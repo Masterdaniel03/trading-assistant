@@ -1,4 +1,4 @@
-"""The unattended daily run: fetch -> research -> paper --execute -> model -> league, plus weekly re-tests.
+"""The unattended daily run: fetch -> model -> paper --execute -> research -> events -> league, plus weekly re-tests.
 
 Started by Windows Task Scheduler (see scripts/install_schedule.ps1), or by
 hand with `python main.py daily`. Each step runs as its own process, so one
@@ -15,6 +15,12 @@ Safety does not depend on this file: `paper` still refuses to buy on stale
 prices, still applies the stop-loss and position caps, and still skips symbols
 with an order waiting. A missed or failed fetch therefore means "no new
 trades today", not wrong trades.
+
+Order. The paper bot follows the ranking model (paper_bot.follow), so the
+model's prices and scores are brought up to date before it trades. If one of
+those steps fails, `paper` finds scores older than the last session and only
+lets stop-loss exits through. The LLM steps (research, events) come after
+trading: they are advisory and the slowest, so they can never delay an order.
 """
 from __future__ import annotations
 
@@ -41,15 +47,17 @@ class Step:
 
 DAILY = [
     Step("fetch prices", ["fetch"]),
-    Step("research notes (Gemini)", ["research"]),
-    Step("paper trading", ["paper", "--execute"]),
     Step("model prices", ["model-fetch"]),
     Step("company filings (SEC)", ["fundamentals-fetch"]),
     Step("model scores", ["model-score"]),
+    Step("paper trading", ["paper", "--execute"]),
+    Step("research notes (Gemini)", ["research"]),
+    Step("earnings releases (SEC + Gemini)", ["events"]),
     Step("bot league", ["league"]),
     Step("update the news archive", ["news-archive"], weekly=True),
     Step("walk-forward re-test", ["walk-forward"], weekly=True),
     Step("news test", ["news-test"], weekly=True),
+    Step("earnings release scores", ["events-score"], weekly=True),
     Step("ranking model test", ["model-test"], weekly=True),
 ]
 

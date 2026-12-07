@@ -315,3 +315,20 @@ def alerts_table(conn, limit: int = 50) -> pd.DataFrame:
     table["new"] = table["read"] == 0
     return table[["when", "level", "title", "detail", "delivered", "failed", "new"]]
 
+
+
+def event_notes(path, limit: int = 30) -> pd.DataFrame:
+    """The latest earnings releases the LLM read and kept a view on (tradebot/events.py), newest first."""
+    from pathlib import Path
+    columns = ["filed", "ticker", "stance", "confidence", "guidance", "revenue", "earnings", "summary"]
+    if not Path(path).exists():
+        return pd.DataFrame(columns=columns)
+    from tradebot import events
+    conn = events.connect(str(path))
+    table = pd.read_sql_query(
+        "SELECT f.accepted, f.ticker, n.stance, n.confidence, n.guidance, n.revenue, n.earnings, n.summary "
+        "FROM notes n JOIN filings f USING (accession) WHERE n.status = 'ok' ORDER BY f.accepted DESC LIMIT ?",
+        conn, params=(limit,))
+    conn.close()
+    table["filed"] = pd.to_datetime(table.pop("accepted"), utc=True).dt.tz_convert(NY).dt.tz_localize(None)
+    return table[columns]

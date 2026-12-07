@@ -11,6 +11,8 @@
     python main.py research-score            # how past research notes compare with later prices
     python main.py news-archive              # download historical news for the news test
     python main.py news-test                 # does past news predict the next session? (walk-forward)
+    python main.py events                    # LLM reads new earnings releases filed with the SEC
+    python main.py events-score              # score those notes against later prices
     python main.py paper                     # dry run: show orders the bot WOULD place
     python main.py paper --execute           # actually send them to Alpaca paper
     python main.py model-fetch               # prices for the ranking model's wide universe (Alpaca)
@@ -33,7 +35,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from tradebot import db, manifest
+from tradebot import db, manifest, paper_rank
 from tradebot.alerts import raise_alert
 from tradebot.backtest import compare, format_metrics, plot_equity, run_backtest, with_stop_loss
 from tradebot.config import ROOT, load_config, load_secrets
@@ -364,6 +366,90 @@ def cmd_research_score(cfg, args):
         print("are not separate pieces of evidence. A few weeks of notes prove little either way.")
 
 
+def _event_setup(cfg):
+    """events.db, the companies to watch (CIK -> 2015 ticker, today's ticker), and the SEC client."""
+    from tradebot import events, fundamentals
+
+    ec, fc = cfg.get("events"), cfg.get("fundamentals")
+    if not ec or not fc:
+        sys.exit("config.yaml needs both an `events` and a `fundamentals` section.")
+    conn = events.connect(str(ROOT / ec["path"]))
+    links = fundamentals.read_links(fc["ciks"], fc.get("successors"))
+    tickers = paper_rank.read_ticker_map(ROOT / cfg["paper_bot"].get("tickers", "universes/sp500_2016_tickers_today.csv"))
+    if not tickers:
+        sys.exit("No list of today's tickers. Run: python scripts/build_tickers_today.py")
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    return ec, conn, events.companies(links, tickers, today)
+
+
+def cmd_events(cfg, args):
+    """Find new earnings releases (SEC 8-K item 2.02) and let the LLM read them. Trades nothing."""
+    from tradebot import events, fundamentals
+    from tradebot.llm import DEFAULT_MODELS, GeminiLLM
+
+    ec, conn, firms = _event_setup(cfg)
+    secrets = load_secrets()
+    agent = secrets["sec_user_agent"]
+    sec = fundamentals.Sec(agent)
+    with RunLog(LOGS / "events.log", "events") as say:
+        say(f"Earnings releases (8-K item {', '.join(ec['items'])}) accepted from {ec['start']} on, "
+            f"for {len(firms)} companies.")
+        events.find_new(conn, sec, firms, ec["start"], ec["items"], say)
+        if args.find_only:
+            return
+        if not agent or "@" not in agent:
+            say("Cannot read the releases: SEC serves filing documents only to programs that give a name "
+                "and e-mail address. Set SEC_USER_AGENT in .env, e.g. SEC_USER_AGENT=Jane Doe jane@example.com")
+            sys.exit(1)
+        rc = cfg.get("research", {})
+        try:
+            llm = GeminiLLM(secrets["gemini_key"], rc.get("models") or DEFAULT_MODELS,
+                            rc.get("requests_per_minute", 5))
+        except RuntimeError as e:
+            sys.exit(str(e))
+        bconn = db.connect(cfg["db_path"])
+        db.init_db(bconn)
+        held = events.held_tickers(bconn)
+
+        def tell(note):
+            # Only stocks the paper account holds: an alert for every release would be noise.
+            if note["ticker"] in held:
+                _alert(cfg, bconn, "info", f"Earnings release: {note['ticker']} read as {note['stance']}",
+                       f"{note['company'] or note['ticker']} (held by the paper account). Guidance: "
+                       f"{note['guidance']}. {note['summary']} Advisory only: the bot does not trade on it.",
+                       "events")
+
+        result = events.read_waiting(conn, sec, llm, int(ec["reads_per_day"]), float(ec["max_age_days"]),
+                                     int(ec["max_chars"]), say, on_note=tell)
+        say(f"Read {result.read}: {result.kept} kept, {result.rejected} rejected, {result.failed} failed. "
+            f"{result.skipped} skipped (too old to read, or no release text).")
+        if result.stopped:
+            say(f"Stopped early: {result.stopped}")
+        say("Advisory only: these notes are scored by `events-score`. Nothing trades on them.")
+        if result.stopped and result.kept == 0:
+            sys.exit(1)
+
+
+def cmd_events_score(cfg, args):
+    """Score the LLM's notes on earnings releases against later prices (reports/events_report.md)."""
+    from tradebot import events
+
+    ec, conn, firms = _event_setup(cfg)
+    record = manifest.build("events-score", [sym for sym, _ in firms.values()])
+    mconn = db.connect(cfg["model"]["prices_path"])
+    bconn = db.connect(cfg["db_path"])
+    horizons = [int(h) for h in ec["horizons"]]
+    notes = events.scored_notes(conn, mconn, bconn, horizons, cfg["benchmark"])
+    statuses = dict(conn.execute("SELECT status, COUNT(*) FROM notes GROUP BY status ORDER BY status"))
+    found = {"items": ec["items"], "start": ec["start"], "companies": len(firms),
+             "filings": conn.execute("SELECT COUNT(*) FROM filings").fetchone()[0], "statuses": statuses}
+    check = events.audit(conn, notes, ec["start"])
+    report = events.render(found, notes, ec["test"], horizons, check)
+    _save_report(REPORTS / "events_report.md", report, record)
+    if not check["passed"]:
+        sys.exit("The point-in-time audit failed: see the report.")
+
+
 def cmd_news_archive(cfg, args):
     """Download the historical news the news test needs. Safe to re-run: finished months are skipped."""
     from tradebot import news_archive
@@ -440,11 +526,29 @@ def _record_earlier_orders(conn, broker, say) -> None:
             say(f"  {side:<5} {symbol:<6} sent {ts[:10]}: {info.status}")
 
 
+def _rank_freshness(mconn, bot) -> dict[str, str | None]:
+    """The dates the stale-data guard checks when the paper account follows a rank bot."""
+    prices = mconn.execute("SELECT MAX(date) FROM prices").fetchone()[0]
+    scores = mconn.execute("SELECT MAX(date) FROM model_scores WHERE model = ?", (bot.model,)).fetchone()[0]
+    return {"model prices": prices, f"{bot.model} scores": scores}
+
+
 def cmd_paper(cfg, args):
     from tradebot.broker import AlpacaBroker, enum_text
 
     secrets = load_secrets()
-    risk, pb = cfg["risk"], cfg["paper_bot"]
+    pb = cfg["paper_bot"]
+    follow = pb.get("follow")
+    bot = mconn = None
+    if follow:      # the paper account copies a league rank bot: its model, picks, position cap and stop
+        try:
+            bot = paper_rank.followed_bot(cfg, follow)
+        except ValueError as e:
+            sys.exit(str(e))
+        mconn = db.connect(cfg["model"]["prices_path"])
+        db.init_db(mconn)
+    risk = bot.risk if bot else cfg["risk"]
+    strategy = follow or pb["strategy"]
     conn = db.connect(cfg["db_path"])
     db.init_db(conn)
 
@@ -452,6 +556,7 @@ def cmd_paper(cfg, args):
     with RunLog(LOGS / "paper_trading.log", title) as say:
         try:
             check_live_allowed(secrets["alpaca_paper"], risk)
+            check_live_allowed(secrets["alpaca_paper"], cfg["risk"])   # the global switch always counts
             broker = AlpacaBroker(secrets["alpaca_key"], secrets["alpaca_secret"],
                                   paper=secrets["alpaca_paper"])
         except (RiskViolation, RuntimeError) as e:
@@ -473,9 +578,12 @@ def cmd_paper(cfg, args):
         paused = db.is_paused(conn)
         expected = broker.last_completed_session()    # by the exchange's calendar, not this PC's
         try:
-            check_data_fresh({s: db.last_price_date(conn, s) for s in pb["symbols"]}, expected)
+            if bot:
+                check_data_fresh(_rank_freshness(mconn, bot), expected)
+            else:
+                check_data_fresh({s: db.last_price_date(conn, s) for s in pb["symbols"]}, expected)
         except RiskViolation as e:
-            stale = str(e)
+            stale = str(e) + (" Run model-fetch and model-score first." if bot else "")
         try:
             check_daily_loss(acct["equity"], acct["last_equity"], risk)
         except RiskViolation as e:
@@ -485,17 +593,45 @@ def cmd_paper(cfg, args):
         for sym, pl in stops.items():
             say(f"  STOP  {sym:<6} {pl:+.1%} (limit {-stop_loss_pct(risk):+.1%})")
 
-        targets = _current_targets(cfg, conn, pb["strategy"], pb["symbols"])
-        cooling = [s for s in targets if s not in stops and _in_cooldown(conn, s, risk)]
-        for sym in targets:
-            if sym in stops or sym in cooling:
-                targets[sym] = 0.0
-        say(f"Targets ({pb['strategy']}): " + ", ".join(f"{s} {t:.2f}" for s, t in targets.items()))
-        if cooling:
-            say(f"Held at 0 during the stop-loss cooldown: {', '.join(cooling)}")
+        rank_plan = None
+        if bot:
+            say(f"Following {bot.name}: the {bot.top_n} stocks the {bot.model} model scores highest, "
+                f"re-picked every {bot.rebalance_days} trading days, at most {risk['max_position_pct']:.0%} each, "
+                f"stop-loss at {-stop_loss_pct(risk):+.1%}.")
+            tickers = paper_rank.read_ticker_map(ROOT / pb.get("tickers", "universes/sp500_2016_tickers_today.csv"))
+            try:
+                rank_plan = paper_rank.plan(
+                    conn, mconn, bot, {s: p.market_value for s, p in held.items()}, set(stops), expected, tickers,
+                    lambda symbols, start: paper_rank.today_closes(symbols, start, secrets["alpaca_key"],
+                                                                   secrets["alpaca_secret"]),
+                    stale=bool(stale))
+            except Exception as e:  # noqa: BLE001 - a failed re-pick must never hold back a stop-loss exit
+                problem = f"{type(e).__name__}: {e}"
+                rank_plan = paper_rank.RankPlan(day=None, why=f"the re-pick could not be planned ({problem}); "
+                                                "only stop-loss exits this run",
+                                                targets={s: 0.0 for s in stops})
+                if args.execute:
+                    _alert(cfg, conn, "warning", "Paper bot could not plan its re-pick", problem, "paper")
+            targets, close_unlisted = rank_plan.targets, rank_plan.close_unlisted
+            say(f"Scores of {rank_plan.day}: {rank_plan.why}.")
+            if rank_plan.repick:
+                say(f"Picks ({len(rank_plan.picks)}): " + ", ".join(
+                    sym if sym == today else f"{sym}->{today}" for sym, today, _ in rank_plan.picks))
+                for line in rank_plan.skipped:
+                    say(f"  skipped {line}")
+        else:
+            targets = _current_targets(cfg, conn, pb["strategy"], pb["symbols"])
+            cooling = [s for s in targets if s not in stops and _in_cooldown(conn, s, risk)]
+            for sym in targets:
+                if sym in stops or sym in cooling:
+                    targets[sym] = 0.0
+            say(f"Targets ({pb['strategy']}): " + ", ".join(f"{s} {t:.2f}" for s, t in targets.items()))
+            if cooling:
+                say(f"Held at 0 during the stop-loss cooldown: {', '.join(cooling)}")
+            close_unlisted = pb.get("close_unlisted", True)
 
         orders = plan_orders(targets, {s: p.market_value for s, p in held.items()},
-                             acct["equity"], risk, close_unlisted=pb.get("close_unlisted", True))
+                             acct["equity"], risk, close_unlisted=close_unlisted)
         if stale:
             say(f"Blocked: {stale}")
             say("Only stop-loss exits are allowed.")
@@ -522,9 +658,16 @@ def cmd_paper(cfg, args):
         orders = [o for o in orders if o.symbol not in pending]
         orders.sort(key=lambda o: o.side == "buy")   # sells first, so buys never lean on margin
 
+        def record_pick():
+            # A re-pick counts as done once its orders are out. One cut short by the daily loss limit or
+            # the pause switch is not recorded, so the next run picks again instead of waiting 5 days.
+            if args.execute and rank_plan and rank_plan.repick and not (daily_loss or paused):
+                db.set_setting(conn, paper_rank.LAST_PICK, rank_plan.day)
+
         if not orders:
             say("No orders to send." if (stale or daily_loss or pending or paused)
                 else "Portfolio already on target. No orders.")
+            record_pick()
             return
         say("Planned orders:")
         for o in orders:
@@ -548,7 +691,7 @@ def cmd_paper(cfg, args):
                 continue
             order_id = str(getattr(resp, "id", ""))
             db.log_trade(conn, broker.account_name, o.symbol, side, notional=o.notional,
-                         strategy=pb["strategy"], order_id=order_id,
+                         strategy=strategy, order_id=order_id,
                          notes="stop-loss" if o.symbol in stops else None,
                          status=enum_text(getattr(resp, "status", None)))
             if o.symbol in stops:
@@ -564,6 +707,7 @@ def cmd_paper(cfg, args):
         say(f"Result: {len(orders) - len(failed)} of {len(orders)} orders sent.")
         if failed:
             sys.exit(f"{len(failed)} order(s) failed: {', '.join(failed)}")
+        record_pick()
 
 
 def cmd_log_trade(cfg, args):
@@ -899,6 +1043,9 @@ def build_parser():
     r.add_argument("--show-prompt", action="store_true",
                    help="print what would be sent to the model, and send nothing")
     sub.add_parser("research-score", help="compare past research notes with what prices did next")
+    ev = sub.add_parser("events", help="LLM reads new earnings releases filed with the SEC (advisory)")
+    ev.add_argument("--find-only", action="store_true", help="look for new releases, read nothing")
+    sub.add_parser("events-score", help="score the LLM's notes on earnings releases against later prices")
     sub.add_parser("news-archive", help="download historical news for the news test (resumable)")
     sub.add_parser("news-test", help="walk-forward test: does past news predict the next session?")
     pp = sub.add_parser("paper"); pp.add_argument("--execute", action="store_true")
@@ -927,7 +1074,8 @@ def build_parser():
     al = sub.add_parser("alerts", help="show recent alerts"); al.add_argument("--limit", type=int, default=20)
     sub.add_parser("alert-test", help="send a test alert through every channel that is switched on")
     sub.add_parser("dashboard", help="start the web dashboard")
-    sub.add_parser("daily", help="fetch, research and paper --execute in one go (for the scheduled task)")
+    sub.add_parser("daily", help="the whole day in one go: prices, model, paper --execute, research, events, "
+                                 "league (for the scheduled task)")
     return p
 
 
@@ -936,6 +1084,7 @@ COMMANDS = {
     "backtest-all": cmd_backtest_all, "walk-forward": cmd_walk_forward,
     "signals": cmd_signals, "research": cmd_research, "research-score": cmd_research_score,
     "news-archive": cmd_news_archive, "news-test": cmd_news_test,
+    "events": cmd_events, "events-score": cmd_events_score,
     "paper": cmd_paper, "daily": cmd_daily,
     "log-trade": cmd_log_trade, "report": cmd_report,
     "league": cmd_league, "pause": cmd_pause, "resume": cmd_pause,

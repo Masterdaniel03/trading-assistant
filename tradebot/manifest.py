@@ -2,7 +2,7 @@
 
 A test's settings are written into config.yaml before its first run and never
 tuned against its result. A run record makes that checkable afterwards. Each
-test report (model-test, news-test, walk-forward) gets one, as a "Run record"
+test report (model-test, news-test, events-score, walk-forward) gets one, as a "Run record"
 section at the end of a Markdown report and as a JSON file next to the report
 (`<report>.run.json`; the only record for the walk-forward CSV). It holds:
 
@@ -36,6 +36,7 @@ from tradebot.config import ROOT
 SETTINGS = {
     "model-test": ("model", "fundamentals", "backtest.cost_bps"),
     "news-test": ("news_test", "backtest.cost_bps"),
+    "events-score": ("events", "research.models"),
     "walk-forward": ("walk_forward", "backtest", "risk.max_risk_per_position_pct", "risk.max_position_pct",
                      "risk.stop_cooldown_bars"),
 }

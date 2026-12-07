@@ -132,7 +132,9 @@ with st.sidebar:
                "The buttons above do the same by hand.")
 
 st.title("Trading assistant")
-st.caption(f"{'Paper' if secrets['alpaca_paper'] else 'LIVE'} account, strategy `{bot['strategy']}`. "
+following = (f"following the league bot `{bot['follow']}` (our ranking model)" if bot.get("follow")
+             else f"strategy `{bot['strategy']}`")
+st.caption(f"{'Paper' if secrets['alpaca_paper'] else 'LIVE'} account, {following}. "
            "Nothing is sent to the broker unless you use Send orders in the sidebar.")
 
 # ---- what the last button did
@@ -332,8 +334,9 @@ with league_tab:
 # ---------------------------------------------------------------- signals and research
 with signals_tab:
     board = dd.signal_board(conn, bot["strategy"], cfg["watchlist"])
-    st.markdown(f"**Latest view per symbol** (bot strategy: `{bot['strategy']}`)")
-    st.caption("The research notes are advisory. The bot follows its strategy and does not trade on them.")
+    st.markdown(f"**Latest view per symbol** (trend rule: `{bot['strategy']}`)")
+    st.caption("The research notes are advisory. Nothing trades on them."
+               + (f" The paper account follows `{bot['follow']}`, not this trend rule." if bot.get("follow") else ""))
     st.dataframe(board, hide_index=True, width="stretch", column_config={
         "symbol": "Symbol",
         "bot_target": st.column_config.NumberColumn("Bot target (0 to 1)", format="%.2f"),
@@ -342,6 +345,21 @@ with signals_tab:
         "agreement": "Do they agree?",
         "summary": st.column_config.TextColumn("What the note says", width="large"),
         "prices_to": "Prices up to"})
+
+    st.markdown("**Earnings releases read by the AI**")
+    st.caption("Each time a company in the model's universe files an earnings release with the SEC, Gemini reads it. "
+               "Advisory only: `python main.py events-score` checks whether these views predict anything.")
+    releases = dd.event_notes(ROOT / (cfg.get("events") or {}).get("path", "data/events.db"))
+    if releases.empty:
+        st.info("No releases read yet. They appear after the daily run's `events` step "
+                "(it needs SEC_USER_AGENT in .env).")
+    else:
+        st.dataframe(releases, hide_index=True, width="stretch", column_config={
+            "filed": st.column_config.DatetimeColumn("Filed (New York)", format="MMM D, HH:mm"),
+            "ticker": "Stock", "stance": "View",
+            "confidence": st.column_config.NumberColumn("How sure", format="percent"),
+            "guidance": "Guidance", "revenue": "Revenue", "earnings": "Earnings",
+            "summary": st.column_config.TextColumn("What the release says", width="large")})
 
     st.markdown("**How past research notes turned out**")
     from tradebot import research

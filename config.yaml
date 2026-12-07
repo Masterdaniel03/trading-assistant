@@ -44,6 +44,28 @@ research:
   news_lookback_days: 3        # covers a weekend
   max_news_items: 12           # per symbol, most focused and newest first
 
+# Earnings releases read by the LLM (tradebot/events.py). Settings fixed 2026-12-06, before the first run.
+# Each time a stock of the model's universe files an earnings release with the SEC (form 8-K, item 2.02),
+# the LLM reads the release and gives a checked view; each view is scored on later prices, minus SPY.
+# An LLM may remember what followed older releases, so only releases filed from `start` on are read:
+# the test only runs forward. Nothing trades on these notes unless the pass mark below is met, and even
+# then only through a new league bot with its own settings written down first.
+#   python main.py events          find new releases and read up to the day's budget
+#   python main.py events-score    score the notes -> reports/events_report.md
+events:
+  path: data/events.db
+  start: "2026-12-07"          # releases accepted by SEC on or after this New York date
+  items: ["2.02"]              # 8-K item 2.02: Results of Operations and Financial Condition
+  reads_per_day: 40            # Gemini's free quota is about 20 calls a day per model (4 models)
+  max_age_days: 4              # a release not read within 4 days of filing is skipped for good
+  max_chars: 60000             # of the release text shown to the model; longer ones are cut
+  horizons: [5, 20, 60]        # trading days, open to open from the first open after the note
+  test:                        # the pass mark, fixed before any note existed
+    horizon: 20
+    min_events: 300            # bullish plus bearish notes with a 20-day score
+    min_t: 2.0                 # bullish minus bearish, notes grouped by the week they were entered
+    cost_bps: 5                # per trade; the gap must beat a round trip on both sides (4 trades)
+
 # News test (research only): does past news predict the next session's move?
 # The universe is the Dow 30 as it stood on the start date. Fixing the list up
 # front means the choice of stocks uses no hindsight about who did well later.
@@ -168,6 +190,13 @@ risk:
   allow_live: false            # flip ONLY after months of paper results
 
 paper_bot:
-  strategy: sma_crossover
-  symbols: [SPY, QQQ, AAPL, MSFT, NVDA]   # stocks only for now
+  # Since 2026-12-07 the paper account follows our own ranking model: it copies the league bot named
+  # here (tradebot/paper_rank.py). rank-gbm-sized holds the 25 stocks the gbm model scores highest,
+  # re-picked every 5 trading days, at most 4% each, with the stop sized to that (1.5% / 4% = 37.5%).
+  # Until then it followed trend-core (sma_crossover on the 5 symbols below), a list picked with
+  # hindsight. Remove `follow` to go back to `strategy` and `symbols`.
+  follow: rank-gbm-sized
+  tickers: universes/sp500_2016_tickers_today.csv   # each 2015 ticker -> the ticker it trades under today
+  strategy: sma_crossover                 # used only without `follow`
+  symbols: [SPY, QQQ, AAPL, MSFT, NVDA]   # used only without `follow`
   close_unlisted: true   # sell positions in the paper account that aren't in `symbols`

@@ -14,11 +14,12 @@ A research and paper-trading system: price data → backtests and walk-forward t
 - Tests: `.venv\Scripts\python -m pytest -q` (about 90 seconds). Tests set `TRADEBOT_ALERTS=off`, so they never send real alerts. A fake broker is in `tests/conftest.py`.
 - Everything else is `python main.py <command>`. See the README's Commands table. `paper` is a dry run unless given `--execute`.
 - Long data jobs (`model-fetch --full`, `fundamentals-fetch --full`, `news-archive`, `model-test --rebuild`) take minutes: run them in the background.
+- The paper account follows the league bot in `paper_bot.follow` (our ranking model), so the daily run scores the model before `paper`. LLM notes (`research`, `events`) are advisory and trade nothing; `events` can only be tested forward, because the LLM may remember older releases.
 
 ## Layout
 - `main.py`: the CLI (one `cmd_*` function per command). `config.yaml`: all settings, loaded by `tradebot/config.py`, which also resolves paths.
-- `tradebot/`: `data.py` prices, `strategies.py`, `backtest.py`, `walkforward.py`, `rebalance.py` + `risk.py` + `broker.py` (paper bot), `league.py`, `research.py` + `llm.py` + `news.py` (LLM notes), `newstest.py` + `news_archive.py`, `modeldata.py` + `features.py` + `fundamentals.py` + `rankmodel.py` (ranking model), `daily.py` (scheduled run), `alerts.py`, `dashboard_data.py` + `dashboard_charts.py`, `manifest.py` (run records on test reports).
-- `dashboard.py`: the Streamlit page. `universes/`: the no-hindsight S&P 500 list as of end 2015, plus its SEC CIKs and CIK successors. `scripts/`: `build_universe.py`, `install_schedule.ps1`, `league_attribution.py` (what the stop-loss and costs take from the rank bots; read-only).
+- `tradebot/`: `data.py` prices, `strategies.py`, `backtest.py`, `walkforward.py`, `rebalance.py` + `risk.py` + `broker.py` (paper bot), `paper_rank.py` (the paper account copying a league rank bot), `league.py`, `research.py` + `llm.py` + `news.py` (LLM notes), `events.py` (the LLM reading SEC earnings releases, scored forward), `newstest.py` + `news_archive.py`, `modeldata.py` + `features.py` + `fundamentals.py` + `rankmodel.py` (ranking model), `daily.py` (scheduled run), `alerts.py`, `dashboard_data.py` + `dashboard_charts.py`, `manifest.py` (run records on test reports).
+- `dashboard.py`: the Streamlit page. `universes/`: the no-hindsight S&P 500 list as of end 2015, plus its SEC CIKs, CIK successors, and today's ticker for each stock (checked by price). `scripts/`: `build_universe.py`, `build_tickers_today.py`, `install_schedule.ps1`, `league_attribution.py` (what the stop-loss and costs take from the rank bots; read-only).
 - Generated and not committed: `data/*.db`, `data/models/`, `logs/`, most of `reports/`.
 
 ## Rules that matter here

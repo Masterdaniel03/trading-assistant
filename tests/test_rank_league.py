@@ -319,9 +319,10 @@ def test_the_model_commands_are_wired_into_the_command_line():
         assert callable(main.COMMANDS[name])
 
 
-def test_the_daily_run_trades_before_it_touches_the_model():
+def test_the_daily_run_scores_the_model_before_the_paper_bot_follows_it():
     from tradebot.daily import DAILY
     order = [step.args[0] for step in DAILY if not step.weekly]
-    assert order.index("paper") < order.index("model-fetch") < order.index("model-score") < order.index("league")
+    assert order.index("model-fetch") < order.index("model-score") < order.index("paper") < order.index("league")
+    assert order.index("paper") < order.index("research") and order.index("paper") < order.index("events")
     assert order.index("model-fetch") < order.index("fundamentals-fetch") < order.index("model-score")
     assert [step.args[0] for step in DAILY if step.weekly][-1] == "model-test"

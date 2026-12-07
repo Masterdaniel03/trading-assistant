@@ -19,6 +19,10 @@ A research and paper-trading system for stocks and crypto. It ingests market dat
   SEC EDGAR (10-K/10-Q facts) ──► fundamentals.py (point in time) ─┴► rankmodel.py ──► scores
                                                                      (walk-forward)     │
                                          reports/model_test_report.md ◄─────────────────┴──► league rank bots
+                                                                                              │
+                                              paper_rank.py: the paper account copies one ◄──┘
+
+  SEC EDGAR (8-K earnings releases) ──► events.py ──► Gemini ──► answer checked ──► notes, scored forward
 
   SQLite ──► dashboard_data.py ──► dashboard.py (Streamlit: charts, controls, run history)
 
@@ -32,7 +36,7 @@ A research and paper-trading system for stocks and crypto. It ingests market dat
 **Where things are**
 - `main.py`: every command below. `config.yaml`: all settings. `.env`: keys (never committed).
 - `tradebot/`: the code, one file per box in the diagram above, plus `db.py` (SQLite tables), `daily.py` (the scheduled run), `manifest.py` (each test report's run record), `runlog.py`, `retry.py` and `account_sync.py`.
-- `universes/`: the no-hindsight 503-stock list and its SEC numbers. `scripts/`: building that list, installing the scheduled task, and checking what the stop-loss and costs take from the rank bots.
+- `universes/`: the no-hindsight 503-stock list, its SEC numbers, and the ticker each stock trades under today. `scripts/`: building those lists, installing the scheduled task, and checking what the stop-loss and costs take from the rank bots.
 - `tests/`: `pytest`. `data/`, `logs/` and most of `reports/` are made by running the commands and are not committed.
 
 **Two tracks**
@@ -65,20 +69,23 @@ python main.py fetch
 | `python main.py research-score` | Average return after bullish / neutral / bearish notes, once they are old enough to score, both plain and relative to SPY over the same days |
 | `python main.py news-archive` | Download historical news for the news test (resumable; about 10 minutes the first time) |
 | `python main.py news-test` | Walk-forward test: does past news predict the next session? → `reports/news_test_report.md` (see below) |
-| `python main.py paper` | Dry run: shows orders the bot would send |
+| `python main.py events [--find-only]` | Look for new earnings releases filed with the SEC by the model's companies, and let the LLM read up to the day's budget (advisory; see [Earnings releases](#earnings-releases-read-by-the-llm-phase-3b)). `--find-only` looks and reads nothing |
+| `python main.py events-score` | Score those notes against later prices, with the pass mark fixed before the first note → `reports/events_report.md` |
+| `python main.py paper` | Dry run: shows orders the bot would send. The paper account follows the league bot named in `paper_bot.follow` (see [What the paper account follows](#what-the-paper-account-follows)) |
 | `python main.py paper --execute` | Sends those orders to Alpaca paper. Every run, dry or not, is appended to `logs/paper_trading.log`; the next run records what each earlier order filled at |
 | `python main.py model-fetch [--full]` | Download or refresh daily prices for the ranking model's 503-stock universe from Alpaca, into their own database |
 | `python main.py fundamentals-fetch [--full]` | Download the company filings (SEC EDGAR) for the model's companies, about 6 minutes the first time. Later runs download again only the companies with a 10-K or 10-Q not stored yet |
 | `python main.py model-score [--rebuild]` | Score every stock for each day that has no score yet (the daily step) |
 | `python main.py model-test [--rebuild]` | Walk-forward test of the ranking model → `reports/model_test_report.md` (see below). `--rebuild` deletes stored scores and saved models first; needed after changing `model` settings |
 | `python main.py league` | Replay every league bot on the stored prices and print the leaderboard (see below) |
+| `python scripts/build_tickers_today.py` | Find the ticker each 2015 stock trades under today (FB is META), checked by price, for the paper account's orders → `universes/sp500_2016_tickers_today.csv` |
 | `python scripts/league_attribution.py [--end DATE]` | Replay each rank bot as set, without its stop-loss, and without stop-loss or costs, against `hold-sp500` (research only; nothing is stored). See [Why the rank bots trail](#why-the-rank-bots-trail-hold-sp500) |
 | `python main.py pause` / `resume` | Stop the paper bot from buying, or let it buy again. Sells and stop-loss exits always go through |
 | `python main.py alerts` / `alert-test` | List recent alerts, or send a test alert through every channel that is switched on |
 | `python main.py log-trade buy AAPL 2 228.50 --followed-ai yes --notes "..."` | Record a manual Fidelity trade (the dashboard has a form for this too) |
 | `python main.py dashboard` | Open the dashboard in your browser (see below) |
 | `python main.py report` | Trade counts, % of manual trades that followed the AI, latest equity |
-| `pytest` | Run tests (indicators, signals, look-ahead, costs, risk limits, paper runs, research checks, company filings' dating, run records, DB) |
+| `pytest` | Run tests (indicators, signals, look-ahead, costs, risk limits, paper runs, the paper account following a rank bot, research checks, earnings-release notes, company filings' dating, run records, DB) |
 
 Settings (watchlist, strategy parameters, risk limits, league bots, alerts) are in `config.yaml`.
 With no symbols given, `fetch` downloads the watchlist plus every symbol a league bot trades.
@@ -97,6 +104,32 @@ A kept answer is logged as a signal with strategy `llm_news`, with the reasoning
 **The bot does not trade on these notes.** An LLM's view can't be backtested honestly, because the model may already know what happened next. The only fair test is forward: log the notes now and compare them with later prices using `research-score`.
 
 `research-score` reports each note's return two ways: plain, and minus SPY's return over the same days. The watchlist moves with the market, so the plain return mostly measures the market: in the first week of notes (November 2026) SPY fell, and bullish, neutral and bearish notes were all followed by losses. Only the return relative to SPY says whether a note knew something about the stock. Notes on the same symbol a few days apart cover mostly the same days, so they are not independent evidence.
+
+## Earnings releases read by the LLM (Phase 3b)
+The research notes above read the same few symbols' headlines every day, so they overlap and say little each. `python main.py events` reads events instead. Each time one of the ranking model's companies files an earnings release with the SEC (form 8-K, item 2.02), Gemini reads the release itself and answers in a fixed shape:
+- revenue and earnings against a year earlier (up, flat, down, or not stated);
+- what the company did to its own outlook (raised, reaffirmed, lowered, withdrawn, first given, or none);
+- a view: will the release make the stock do better or worse than the market over the next month (bullish, neutral or bearish), with a confidence, a summary and its reasons;
+- one to three short phrases copied word for word from the release that the view rests on.
+
+The answer is kept only if every quoted phrase really is in the release, every dollar amount and percentage it writes appears there too, and a bullish or bearish view quotes the release at least once. Otherwise it is stored as rejected, with the reason.
+
+**Why this can only be tested forward.** An LLM may remember how a stock moved after an older earnings release. Reading past releases would test its memory, not its reading (published work on GPT shows this, and also finds that a model's general knowledge of a company can distract it). So only releases filed from `events.start` (2026-12-07) on are read. The note is written first and the prices come later.
+
+**Point in time.**
+- SEC stamps each filing with its acceptance time, to the second. A note is stored with the time it was written.
+- A note is scored from the first market open after it was written, open to open over 5, 20 and 60 trading days, minus SPY over the same days.
+- The daily run reads releases after the close, so the stock's first reaction (after hours and at the next open) is already in the entry price. The test asks whether a note predicts the drift beyond that first move. The report also records that first move, to check that a note isn't just repeating it.
+- The model sees the release and nothing else: no prices.
+- `events-score` prints a point-in-time audit (no note dated before its filing, no entry before its note) and stops with an error if it fails.
+
+**The free quota.** Gemini's free tier gives about 20 calls a day per model, about 80 across the four models in `config.yaml`. `events` reads at most 40 releases a day, which covers most days. In the busiest weeks of an earnings season there are more. Waiting releases are then read in an order set by a hash of their SEC number: effectively random and fixed when they are filed, so which ones get read can't depend on how the stock then moved. A release not read within 4 days is skipped.
+
+**The pass mark, fixed on 2026-12-06 before the first note** (`events.test`): at least 300 bullish or bearish notes with a 20-day score; bullish minus bearish, measured against SPY, with a t-statistic of at least 2 when notes are grouped by the week they were entered (notes in the same week share that week's news); and a gap larger than 0.20%, the cost of a round trip on both sides. Earnings seasons come four times a year, so 300 notes take one or two seasons. Until then the notes change nothing. If the mark is met, the notes may tilt a new league bot, with its own settings written down first. If not, they stay research and alerts.
+
+**Alerts.** When a release comes from a stock the paper account holds, the note is sent as an alert. The dashboard's Signals tab lists the latest notes.
+
+**SEC access.** Finding releases uses data.sec.gov, which works for any program. The release documents are on www.sec.gov, which refuses programs that give no e-mail address. Set `SEC_USER_AGENT` in `.env` to your name and e-mail (for example `SEC_USER_AGENT=Jane Doe jane@example.com`). Until then `events` finds releases but can't read them, and the daily run reports that step as failed.
 
 ## News test
 `python main.py news-test` asks one question: do headlines that were already public before the open predict how a stock does that day, relative to the others? It is research only and places no trades. The universe is the 30 Dow stocks as of 2020-01-01, fixed up front so the choice uses no hindsight.
@@ -195,6 +228,20 @@ Picking the bot with the best history and trusting it is the overfitting this pr
 
 Choosing a stop after seeing this history would be hindsight. So the original rank bots keep their 7.5% stop and their live record, and the `-sized` copies were added with their settings written into `config.yaml` first. Only their live record, from 2026-11-19 on, counts as evidence.
 
+## What the paper account follows
+Since 2026-12-07 the paper account follows our own ranking model. It copies the league bot named in `paper_bot.follow`, `rank-gbm-sized` (`tradebot/paper_rank.py`):
+- after each close, the 25 stocks the `gbm` model scores highest, equal weight, re-picked every 5 trading days on the same days as the league bot;
+- between re-picks, only stop-loss exits;
+- that bot's risk settings: at most 4% of the account in one stock, so the stop is 1.5% / 4% = 37.5%, with the same 20-day cooldown. The 3% daily loss limit, the stale-data check and the pause switch are unchanged.
+
+**Why the switch.** It used to follow `trend-core` (the 50/200-day trend rule on SPY, QQQ, AAPL, MSFT and NVDA). That list was picked knowing NVDA, AAPL and MSFT had become winners, so its +25% a year history is hindsight, and its live record was the league's worst (−5.8% in its first 14 live days, against −3.5% for SPY). `rank-gbm-sized` was not picked with hindsight: its stocks come from the no-hindsight 2015 list and its scores from a walk-forward model. It has no proven edge either (its history trails `hold-sp500`'s Sharpe ratio, 0.76 against 0.82). What the switch gains is an honest live record, plus a check on the league's simulation: the gap between the paper account and the league bot is what real fills cost.
+
+**Tickers.** The model knows each stock by its 2015 ticker (FB, PCLN). Orders need today's (META, BKNG). `scripts/build_tickers_today.py` writes `universes/sp500_2016_tickers_today.csv`: 396 of the 397 stocks still trading, 32 of them under a new ticker. Each row was accepted only because Alpaca's prices under the new ticker move exactly like the model's prices for that stock, so a ticker now used by a different company (DOW, IR) is never confused with the old one. Before every re-pick the paper bot checks this again over the last two weeks of prices. A stock that fails the check, or has no ticker today, is skipped, the next best one takes its place, and the log says so.
+
+**Daily order.** The paper step now needs the day's scores, so the daily run updates the model's prices and scores first. If either is behind, the stale-data guard lets only stop-loss exits through.
+
+To go back to the trend rule, remove `follow` from `paper_bot` in `config.yaml`.
+
 ## Alerts
 The system tells you when something needs attention:
 
@@ -228,20 +275,20 @@ Everything shown comes from the local database. The broker-side numbers (balance
 
 ## Safety rails
 - Paper trading by default. Live trading raises an error unless `risk.allow_live: true` **and** `ALPACA_PAPER=false`.
-- Max 20% of equity in any one symbol, no margin, and no new buys after a 3% daily loss (sells that reduce risk still go through).
+- The paper account uses the risk settings of the league bot it follows (`paper_bot.follow`): for `rank-gbm-sized`, at most 4% of equity in any one stock. Without `follow`, at most 20%. No margin, and no new buys after a 3% daily loss (sells that reduce risk still go through).
 - Running `paper --execute` twice is safe: a symbol with an order still waiting to fill gets no second order. Sells are sent before buys.
-- Each position risks at most 1.5% of equity: a 7.5% stop-loss (1.5% / 20%), checked each time `paper` runs, followed by a 20-bar cooldown. It is not a resting order, so a price gap or a long gap between runs can lose more. Stops still execute when the daily-loss or stale-data guards block buying.
+- Each position risks at most 1.5% of equity: the stop-loss is 1.5% divided by the position cap (37.5% at 4%; 7.5% at 20%), checked each time `paper` runs, followed by a 20-bar cooldown. It is not a resting order, so a price gap or a long gap between runs can lose more. Stops still execute when the daily-loss or stale-data guards block buying.
 - `backtest` and `walk-forward` include the stop; pass `--no-stop` to compare without it.
-- If any bot symbol is missing the close of the latest finished session, `paper` sends stop-loss exits only. Which session that is comes from Alpaca's exchange calendar, so holidays and your PC's timezone don't matter.
+- If the model's prices or scores (or, without `follow`, any bot symbol's close) are missing the latest finished session, `paper` sends stop-loss exits only. Which session that is comes from Alpaca's exchange calendar, so holidays and your PC's timezone don't matter.
 - `fetch` stores finished daily bars only: today's stock bar is left out until 16:15 New York time, and today's crypto bar until the UTC day ends.
-- Positions in the paper account that aren't in `paper_bot.symbols` are closed (`paper_bot.close_unlisted`).
+- At each re-pick, positions in the paper account that aren't among the picks are closed. Without `follow`, positions that aren't in `paper_bot.symbols` are closed (`paper_bot.close_unlisted`).
 - `paper` is a dry run unless you pass `--execute`.
 - `python main.py pause` (or the dashboard's Pause button) stops all buying until `resume`. Sells and stop-loss exits still go through.
 - The league bots are simulations. They never send an order to any broker.
 - Never commit `.env`. Never give any key withdrawal permissions.
 
 ## Daily routine (automatic)
-`python main.py daily` runs the whole day in one go: `fetch`, then `research`, then `paper --execute`, then `model-fetch`, `fundamentals-fetch`, `model-score` and `league`. Trading comes first, so a problem in the model steps can never delay an order. On the last trading day of each week it also updates the news archive and re-runs `walk-forward`, `news-test` and `model-test`. It skips weekends and market holidays (using Alpaca's calendar). Each step runs separately, so one failure doesn't stop the rest. Everything is appended to `logs/daily_run.log`, each run is stored for the dashboard's run history, and a problem raises an alert.
+`python main.py daily` runs the whole day in one go: `fetch`, `model-fetch`, `fundamentals-fetch` and `model-score`, then `paper --execute`, then `research`, `events` and `league`. The paper account follows the ranking model, so the model's scores come first; if they are behind, the paper bot only lets stop-loss exits through. The LLM steps come after trading, so they can never delay an order. On the last trading day of each week it also updates the news archive and re-runs `walk-forward`, `news-test`, `events-score` and `model-test`. It skips weekends and market holidays (using Alpaca's calendar). Each step runs separately, so one failure doesn't stop the rest. Everything is appended to `logs/daily_run.log`, each run is stored for the dashboard's run history, and a problem raises an alert.
 
 **Why 2:30 pm when the market opens at 6:30 am (Pacific)?** The strategies decide from daily closing prices, and the close is at 1:00 pm Pacific. The run happens after that, once the day's prices are final, and its orders wait at the broker and fill by themselves at the next open, 6:30 am. Running at 6:30 am instead would use the same closing prices, only 17 hours later.
 
@@ -257,7 +304,8 @@ The PC has to be on (or asleep, which Windows can wake it from). If it was off a
 - [x] Phase 2a: walk-forward / out-of-sample testing; more strategies (momentum, volatility targeting)
 - [ ] Phase 2b: crypto on Alpaca (`BTC/USD`)
 - [x] Phase 3a: LLM research layer (recent news → a checked stance with written reasoning, stored in `signals.reason`; forward scoring)
-- [ ] Phase 3b: earnings dates and filings as extra research inputs; run research after events (earnings, 8-K filings, unusually large price moves or news volume) instead of on the same list every day, so notes overlap less and `research-score` gets more independent evidence; decide from the scores whether the notes should influence the bot
+- [x] Phase 3b, first part: the LLM reads each earnings release (SEC 8-K item 2.02) of the model's companies on the day it is filed; checked answers, forward scoring (`events`, `events-score`), pass mark fixed 2026-12-06
+- [ ] Phase 3b, second part: once `events-score` has 300 scored notes (one or two earnings seasons), apply the pass mark. Only if it passes, a new league bot that tilts the rank picks by the notes, its settings written down first
 - [x] Phase 3c: point-in-time news test (walk-forward, headlines → next session)
 - [x] Phase 4: Streamlit dashboard: bot vs. manual vs. SPY, Sharpe, drawdown, AI-follow rate
 - [x] Phase 4b: failure alerts, pause switch, bot league (8 simulated bots, 52 symbols), dashboard controls and run history
@@ -265,8 +313,11 @@ The PC has to be on (or asleep, which Windows can wake it from). If it was off a
 - [x] Phase 6b: fundamentals from SEC filings, dated by when each number became public, as extra model inputs (9 inputs; `ridge-fund` and `gbm-fund`, each compared with its price-only twin)
 - [x] What the stop-loss and costs take from the rank bots (`scripts/league_attribution.py`); rank bot copies with a stop sized to their positions
 - [x] A run record (commit, settings and stock-list fingerprints) on every test report
+- [x] The paper account follows our own ranking model (`rank-gbm-sized`), with today's tickers checked by price
 - [ ] Phase 5: write-up of results (including what didn't work). Waits for a few months of live league and research-note records
 - [ ] Next test to pre-register: the same filing inputs against a one-to-three-month horizon, the scale at which value and quality effects were found
+- [ ] Test to pre-register: how much each company changes the wording of its 10-K and 10-Q from one filing to the next, against the next one to three months ("Lazy Prices", Cohen, Malloy and Nguyen, 2020). Text similarity needs no LLM, so it can be backtested over 2016 to 2026 without the LLM's memory problem
+- [ ] League bots that size each stock by how much it swings, so a volatile stock like NVDA doesn't carry most of the risk or hit its stop on ordinary noise
 
 ## Run records
 A test's settings are written into `config.yaml` before its first run and never tuned against its result. Each test report records what it ran with, so that can be checked later. `model-test` and `news-test` end their report with a **Run record** section, and `model-test`, `news-test` and `walk-forward` each save a JSON file next to their report (for example `reports/model_test_report.run.json`). The record holds:
