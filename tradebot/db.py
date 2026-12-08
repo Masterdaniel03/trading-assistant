@@ -166,6 +166,19 @@ CREATE TABLE IF NOT EXISTS model_scores (
     model TEXT NOT NULL, date TEXT NOT NULL, symbol TEXT NOT NULL, score REAL NOT NULL,
     PRIMARY KEY (model, date, symbol)
 );
+-- One row per verdict (tradebot/verdict.py), kept so verdicts can be scored on later prices.
+CREATE TABLE IF NOT EXISTS verdicts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,     -- when it was written, UTC
+    symbol      TEXT NOT NULL,     -- today's ticker
+    as_of       TEXT NOT NULL,     -- the latest close it used
+    verdict     TEXT NOT NULL,     -- hold off | buy | avoid | no clear answer
+    lean        INTEGER NOT NULL,  -- net lean of the unproven votes (information only)
+    proven_lean INTEGER NOT NULL,  -- net lean of the votes that passed their tests
+    warnings    TEXT,              -- JSON list of SEC warnings
+    signals     TEXT,              -- JSON list of what each signal said
+    text        TEXT NOT NULL      -- the verdict as shown
+);
 CREATE TABLE IF NOT EXISTS league_positions (
     bot TEXT NOT NULL, symbol TEXT NOT NULL, qty REAL NOT NULL, entry_price REAL,
     last_price REAL, value REAL NOT NULL,

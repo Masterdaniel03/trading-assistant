@@ -66,6 +66,22 @@ events:
     min_t: 2.0                 # bullish minus bearish, notes grouped by the week they were entered
     cost_bps: 5                # per trade; the gap must beat a round trip on both sides (4 trades)
 
+# Verdicts (tradebot/verdict.py): `python main.py verdict NVDA` gathers what every part of the project says
+# about one stock, how much each part has proven, and the warnings in the company's SEC filings, then applies
+# fixed rules. Rules and settings fixed 2026-12-07, before the first verdict:
+#   1. A serious warning in the company's SEC filings that is not resolved -> "hold off".
+#   2. Otherwise only signals that passed their own test decide -> "buy" or "avoid". The four ranking
+#      models share one idea, so together they cast one vote.
+#   3. Otherwise -> "no clear answer", with the unproven signals' lean shown for information only.
+# The daily `events` step also alerts once on each serious, unresolved warning for a stock the paper account holds.
+# Every verdict is stored and scored on later prices (`verdict-score`). Research, not advice.
+verdict:
+  flag_days: 90                    # SEC warnings filed within this many days count
+  research_max_age_days: 5         # an older research note is not used; a new one is asked for (1 Gemini call)
+  earnings_note_max_age_days: 100  # an earnings-release note older than this is not used
+  min_t: 2.0                       # a signal is proven when its test's t-statistics reach this (see verdict.py)
+  horizons: [5, 20]                # trading days after the verdict that `verdict-score` looks at
+
 # News test (research only): does past news predict the next session's move?
 # The universe is the Dow 30 as it stood on the start date. Fixing the list up
 # front means the choice of stocks uses no hindsight about who did well later.

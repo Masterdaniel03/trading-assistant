@@ -171,7 +171,7 @@ def test_sending_orders_needs_the_box_ticked(tmp_path, monkeypatch):
 def test_the_trade_form_saves_a_manual_trade(tmp_path, monkeypatch):
     path = tmp_path / "t.db"
     page = open_page(path, tmp_path, monkeypatch)
-    page.text_input[0].set_value("aapl")
+    next(t for t in page.text_input if t.label == "Symbol").set_value("aapl")
     numbers = {n.label: n for n in page.number_input}
     numbers["Shares"].set_value(2.0)
     numbers["Price per share"].set_value(350.0)
@@ -191,3 +191,12 @@ def test_the_trade_form_refuses_an_empty_trade(tmp_path, monkeypatch):
     button(page, "Save trade").click().run()
     assert any("Fill in the symbol" in e.value for e in page.error)
     assert db.trades_df(db.connect(str(path))).empty
+
+
+def test_the_verdict_box_refuses_text_that_is_not_a_ticker(tmp_path, monkeypatch):
+    page = open_page(tmp_path / "v.db", tmp_path, monkeypatch)
+    next(t for t in page.text_input if t.label == "Ticker").set_value("rm -rf /")
+    button(page, "Get a verdict").click().run()
+    assert not page.exception
+    assert [e.value for e in page.error] == ["That does not look like a ticker."]
+    assert "last_action" not in page.session_state

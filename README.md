@@ -71,6 +71,8 @@ python main.py fetch
 | `python main.py news-test` | Walk-forward test: does past news predict the next session? → `reports/news_test_report.md` (see below) |
 | `python main.py events [--find-only]` | Look for new earnings releases filed with the SEC by the model's companies, and let the LLM read up to the day's budget (advisory; see [Earnings releases](#earnings-releases-read-by-the-llm-phase-3b)). `--find-only` looks and reads nothing |
 | `python main.py events-score` | Score those notes against later prices, with the pass mark fixed before the first note → `reports/events_report.md` |
+| `python main.py verdict NVDA [MORE...] [--no-llm] [--offline]` | A verdict on a stock (hold off, buy, avoid or no clear answer) from every signal in the project, how much each has proven, and the warnings in the company's SEC filings, with fixed rules (see [A verdict on one stock](#a-verdict-on-one-stock)). `--no-llm` asks Gemini for nothing; `--offline` fetches no new prices |
+| `python main.py verdict-score` | How past verdicts turned out: the return after each kind of verdict, minus SPY over the same days |
 | `python main.py paper` | Dry run: shows orders the bot would send. The paper account follows the league bot named in `paper_bot.follow` (see [What the paper account follows](#what-the-paper-account-follows)) |
 | `python main.py paper --execute` | Sends those orders to Alpaca paper. Every run, dry or not, is appended to `logs/paper_trading.log`; the next run records what each earlier order filled at |
 | `python main.py model-fetch [--full]` | Download or refresh daily prices for the ranking model's 503-stock universe from Alpaca, into their own database |
@@ -85,7 +87,7 @@ python main.py fetch
 | `python main.py log-trade buy AAPL 2 228.50 --followed-ai yes --notes "..."` | Record a manual Fidelity trade (the dashboard has a form for this too) |
 | `python main.py dashboard` | Open the dashboard in your browser (see below) |
 | `python main.py report` | Trade counts, % of manual trades that followed the AI, latest equity |
-| `pytest` | Run tests (indicators, signals, look-ahead, costs, risk limits, paper runs, the paper account following a rank bot, research checks, earnings-release notes, company filings' dating, run records, DB) |
+| `pytest` | Run tests (indicators, signals, look-ahead, costs, risk limits, paper runs, the paper account following a rank bot, research checks, earnings-release notes, verdicts and SEC warnings, company filings' dating, run records, DB) |
 
 Settings (watchlist, strategy parameters, risk limits, league bots, alerts) are in `config.yaml`.
 With no symbols given, `fetch` downloads the watchlist plus every symbol a league bot trades.
@@ -130,6 +132,41 @@ The answer is kept only if every quoted phrase really is in the release, every d
 **Alerts.** When a release comes from a stock the paper account holds, the note is sent as an alert. The dashboard's Signals tab lists the latest notes.
 
 **SEC access.** Finding releases uses data.sec.gov, which works for any program. The release documents are on www.sec.gov, which refuses programs that give no e-mail address. Set `SEC_USER_AGENT` in `.env` to your name and e-mail (for example `SEC_USER_AGENT=Jane Doe jane@example.com`). Until then `events` finds releases but can't read them, and the daily run reports that step as failed.
+
+## A verdict on one stock
+`python main.py verdict NVDA` answers "should I buy this now?" as honestly as this project can. It:
+1. brings the stock's prices up to date (`--offline` skips this);
+2. reads the company's list of SEC filings and picks out warnings from the last 90 days (table below);
+3. collects what each part of the project says today: where each of the four ranking models ranks the stock, the trend rule (50-day against 200-day average), the latest Gemini news note (it asks for a new one if the last is more than 5 days old; `--no-llm` skips that), and the latest note on an earnings release;
+4. says how much each of those has proven in its own test. A ranking model counts as proven only if both its ranking skill and its top-25 return after costs reach a t-statistic of 2 in `reports/model_test_report.md`. The earnings-release notes count once `events-score`'s pass mark is met. The trend rule and the news notes have no pass mark, so they never count;
+5. applies fixed rules, written into `config.yaml` (`verdict`) on 2026-12-07 before the first verdict:
+   - **Hold off** if a serious warning in the company's filings is not resolved. While a company's own numbers are in doubt, no signal built on its prices or reports can be trusted on it.
+   - Otherwise **buy** or **avoid** if the proven signals lean that way.
+   - Otherwise **no clear answer**.
+6. adds the facts around it: recent price moves, whether the paper account holds the stock or is barred from it by a stop-loss cooldown, how big a position the paper bot would take and what a bad month would cost at that size, and what would change the verdict.
+
+The four ranking models share their inputs and mostly agree, so together they cast one vote, not four.
+
+| SEC filing | What it means | Serious? | Resolved when |
+|---|---|---|---|
+| NT 10-Q, NT 10-K | The quarterly or annual report will be late | Yes | The late report is filed |
+| 8-K item 4.02 | Earlier financial reports can no longer be relied on | Yes | An amended 10-K/A or 10-Q/A is filed |
+| 8-K item 1.03 | Bankruptcy or receivership | Yes | Stays for the 90 days |
+| 8-K item 3.01 | A delisting notice, or a listing rule failed | Yes | Stays for the 90 days |
+| 8-K items 4.01, 5.02, 1.05, 2.06 | A change of auditor; a director or officer leaving or joining; a cybersecurity incident; a write-down | No, shown only | |
+| Form 144 | An insider plans to sell shares | No, shown only | |
+
+**What to expect.** No signal in this project has passed its test yet (see [Ranking model](#ranking-model) and the earnings-release pass mark), so for now every verdict without a serious warning is "no clear answer". That is the honest answer, not a gap in the code. The unproven signals' lean is shown for information. Once a signal passes its test, it starts to decide, with no change to the rules.
+
+**Example.** On 2026-12-07 the verdict on NVDA was **hold off**: NVIDIA filed a notice on 2026-12-04 that its quarterly report would be late (NT 10-Q), which is not resolved. All four ranking models put it first of 390 stocks, because their inputs favour stocks that fell hard recently. The trend rule and the news note said avoid.
+
+**Alerts.** The daily `events` step already reads every model company's filing list. For each stock the paper account holds, it raises an alert once for each serious, unresolved warning. The paper bot does not act on it.
+
+**Point in time and scoring.** A verdict uses only prices, scores, notes and filings that existed when it was written. Every verdict is stored, and `verdict-score` scores it from the first close it could have traded at: after its last price and after the time it was written. It then reports the return over 5 and 20 trading days minus SPY's. Verdicts on the same stock a few days apart overlap, so a few weeks of them prove little.
+
+**SEC access.** The filing list comes from data.sec.gov and needs no e-mail. A stock outside the 2015 list has to be looked up in SEC's ticker list on www.sec.gov, which needs `SEC_USER_AGENT` in `.env`. Without it the verdict says the filings were not checked.
+
+Research, not advice: nothing trades on a verdict.
 
 ## News test
 `python main.py news-test` asks one question: do headlines that were already public before the open predict how a stock does that day, relative to the others? It is research only and places no trades. The universe is the 30 Dow stocks as of 2020-01-01, fixed up front so the choice uses no hindsight.
@@ -252,6 +289,7 @@ The system tells you when something needs attention:
 | No daily run finished on ... | The previous trading day has no finished run (the PC was off or signed out). Reported by the next run |
 | Stop-loss: selling ... | A position hit its stop and the sell order was sent |
 | Paper bot did not trade / Daily loss limit hit | A guard blocked trading for the day |
+| SEC warning on ... | A stock the paper account holds filed a serious warning with the SEC, such as a notice that its quarterly report will be late (see [A verdict on one stock](#a-verdict-on-one-stock)). Sent once per filing |
 | Daily run: all ok | After each good run (`alerts.daily_summary`), so that silence means trouble |
 
 Every alert is stored in the database, shown at the top of the dashboard until marked as read, and appended to `logs/alerts.log`. It is also sent as a Windows notification (`alerts.desktop`). To get alerts on a phone, install the free **ntfy** app, subscribe to a long random topic name, put the same name in `.env` as `NTFY_TOPIC`, and run `python main.py alert-test`. A Discord webhook (`DISCORD_WEBHOOK_URL`) works too. A channel that fails is recorded on the alert and never stops a run.
@@ -267,7 +305,7 @@ An alert cannot be sent while the PC is off. The daily "all ok" message covers t
 - **Headline numbers:** account value, return since the first trade, SPY over the same days, the worst drop from a peak, and the Sharpe ratio (shown only after 20 trading days, because before that it is noise).
 - **Account value vs SPY buy and hold:** both lines start from the same dollar amount on the day of the first order, so they share one axis.
 - **Holdings and orders:** each holding's share of the account against its cap, its return since entry and how far it is from its stop-loss; every order with its status and fill price.
-- **Signals and research:** the bot's latest signal next to the latest research note for each symbol, whether they agree, and how past notes turned out.
+- **Signals and research:** a box to get a verdict on any stock, and the latest verdicts; the bot's latest signal next to the latest research note for each symbol, whether they agree, and how past notes turned out.
 - **Your own trades:** a form to log a trade, and manual trades valued at the latest close, next to what the same dollars would have made in SPY, split by whether you followed the AI.
 - **Backtests:** the walk-forward summary, the ranking model's test report and the news test report.
 
@@ -314,6 +352,7 @@ The PC has to be on (or asleep, which Windows can wake it from). If it was off a
 - [x] What the stop-loss and costs take from the rank bots (`scripts/league_attribution.py`); rank bot copies with a stop sized to their positions
 - [x] A run record (commit, settings and stock-list fingerprints) on every test report
 - [x] The paper account follows our own ranking model (`rank-gbm-sized`), with today's tickers checked by price
+- [x] A verdict on one stock (`verdict`): every signal, what each has proven, the company's SEC warnings, fixed rules written down first; alerts on serious warnings for held stocks; scored forward (`verdict-score`)
 - [ ] Phase 5: write-up of results (including what didn't work). Waits for a few months of live league and research-note records
 - [ ] Next test to pre-register: the same filing inputs against a one-to-three-month horizon, the scale at which value and quality effects were found
 - [ ] Test to pre-register: how much each company changes the wording of its 10-K and 10-Q from one filing to the next, against the next one to three months ("Lazy Prices", Cohen, Malloy and Nguyen, 2020). Text similarity needs no LLM, so it can be backtested over 2016 to 2026 without the LLM's memory problem

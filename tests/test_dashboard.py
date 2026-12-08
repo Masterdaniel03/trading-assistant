@@ -53,6 +53,8 @@ def fill(conn):
     db.save_research(conn, symbol="QQQ", as_of="2026-11-13", model="m", cache_key="k2", status="error",
                      detail="no model could answer")
     db.save_research(conn, symbol="NVDA", as_of="2026-11-13", model="m", cache_key="k3", status="no_news")
+    conn.execute("INSERT INTO verdicts (ts, symbol, as_of, verdict, lean, proven_lean, text) "
+                 "VALUES ('2026-11-13T22:00:00+00:00', 'NVDA', '2026-11-13', 'hold off', 1, 0, 'HOLD OFF')")
     db.log_trade(conn, "fidelity_manual", "AAPL", "buy", qty=10, price=50.0, notional=500.0, fees=1.0,
                  followed_ai=1, ts="2026-11-11T15:00:00+00:00")
     db.log_trade(conn, "fidelity_manual", "MSFT", "buy", qty=1, price=200.0, notional=200.0,
@@ -252,7 +254,7 @@ def test_page_shows_a_filled_account(tmp_path, monkeypatch):
     assert tiles["Sharpe ratio"] == "n/a"                         # two days is not enough
     assert tiles["Profit on your trades"] == "$79.00"             # +99 and -20
     assert tiles["Trades that followed the AI"] == "50.00%"
-    assert len(page.dataframe) >= 6                               # holdings, orders, signals, notes, trades...
+    assert len(page.dataframe) >= 7                               # holdings, orders, verdicts, signals, notes...
     assert not page.error
     # the test database has no prices for two of the bot's symbols, and the page says so
     assert [w.value for w in page.warning] == ["No prices for: NVDA, QQQ"]

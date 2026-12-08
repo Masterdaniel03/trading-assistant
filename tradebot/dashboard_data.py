@@ -332,3 +332,15 @@ def event_notes(path, limit: int = 30) -> pd.DataFrame:
     conn.close()
     table["filed"] = pd.to_datetime(table.pop("accepted"), utc=True).dt.tz_convert(NY).dt.tz_localize(None)
     return table[columns]
+
+
+def recent_verdicts(conn, limit: int = 20) -> pd.DataFrame:
+    """The latest verdicts (tradebot/verdict.py), newest first."""
+    columns = ["written", "symbol", "verdict", "unproven_lean", "prices_to"]
+    table = pd.read_sql_query("SELECT ts, symbol, verdict, lean, as_of FROM verdicts ORDER BY id DESC LIMIT ?",
+                              conn, params=(limit,))
+    if table.empty:
+        return pd.DataFrame(columns=columns)
+    table["written"] = pd.to_datetime(table.pop("ts"), utc=True).dt.tz_convert(NY).dt.tz_localize(None)
+    table["unproven_lean"] = table.pop("lean").map(lambda x: "buy" if x > 0 else "avoid" if x < 0 else "neither")
+    return table.rename(columns={"as_of": "prices_to"})[columns]

@@ -13,6 +13,8 @@
     python main.py news-test                 # does past news predict the next session? (walk-forward)
     python main.py events                    # LLM reads new earnings releases filed with the SEC
     python main.py events-score              # score those notes against later prices
+    python main.py verdict NVDA [MORE...]    # buy / avoid / hold off / no clear answer, with every reason
+    python main.py verdict-score             # how past verdicts turned out against SPY
     python main.py paper                     # dry run: show orders the bot WOULD place
     python main.py paper --execute           # actually send them to Alpaca paper
     python main.py model-fetch               # prices for the ranking model's wide universe (Alpaca)
@@ -31,6 +33,7 @@ import argparse
 import logging
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -382,6 +385,29 @@ def _event_setup(cfg):
     return ec, conn, events.companies(links, tickers, today)
 
 
+def _red_flag_check(cfg, bconn, held, say):
+    """While `events` reads each company's filing list: alert once per serious, unresolved SEC warning
+    (a late-report notice, a non-reliance 8-K, ...) on a stock the paper account holds. See verdict.py."""
+    from tradebot import verdict
+
+    flag_days = int((cfg.get("verdict") or {}).get("flag_days", 90))
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+    def check(ticker, doc):
+        if ticker not in held:
+            return
+        for w in verdict.red_flags(doc, today, flag_days):
+            title = f"SEC warning on {ticker}: {w.form} filed {w.date}"
+            if bconn.execute("SELECT 1 FROM alerts WHERE title = ?", (title,)).fetchone():
+                continue                                  # already told
+            say(f"  {title}: {w.what}")
+            _alert(cfg, bconn, "warning", title,
+                   f"{(doc or {}).get('name') or ticker} (held by the paper account) filed {w.what}. "
+                   f"Not resolved until {w.wait_for}. The paper bot does not act on this; "
+                   f"see python main.py verdict {ticker}", "events")
+    return check
+
+
 def cmd_events(cfg, args):
     """Find new earnings releases (SEC 8-K item 2.02) and let the LLM read them. Trades nothing."""
     from tradebot import events, fundamentals
@@ -391,10 +417,14 @@ def cmd_events(cfg, args):
     secrets = load_secrets()
     agent = secrets["sec_user_agent"]
     sec = fundamentals.Sec(agent)
+    bconn = db.connect(cfg["db_path"])
+    db.init_db(bconn)
+    held = events.held_tickers(bconn)
     with RunLog(LOGS / "events.log", "events") as say:
         say(f"Earnings releases (8-K item {', '.join(ec['items'])}) accepted from {ec['start']} on, "
             f"for {len(firms)} companies.")
-        events.find_new(conn, sec, firms, ec["start"], ec["items"], say)
+        events.find_new(conn, sec, firms, ec["start"], ec["items"], say,
+                        on_doc=_red_flag_check(cfg, bconn, held, say))
         if args.find_only:
             return
         if not agent or "@" not in agent:
@@ -407,10 +437,6 @@ def cmd_events(cfg, args):
                             rc.get("requests_per_minute", 5))
         except RuntimeError as e:
             sys.exit(str(e))
-        bconn = db.connect(cfg["db_path"])
-        db.init_db(bconn)
-        held = events.held_tickers(bconn)
-
         def tell(note):
             # Only stocks the paper account holds: an alert for every release would be noise.
             if note["ticker"] in held:
@@ -448,6 +474,228 @@ def cmd_events_score(cfg, args):
     _save_report(REPORTS / "events_report.md", report, record)
     if not check["passed"]:
         sys.exit("The point-in-time audit failed: see the report.")
+
+
+def _refresh_prices(cfg, conn, sym) -> str | None:
+    """Bring one stock's closes in the main database up to date. Returns the problem in words, or None."""
+    full_start = cfg["start_date"]
+    start = incremental_start(db.last_price_date(conn, sym), full_start)
+    try:
+        result = fetch_prices(sym, start)
+        if start != full_start and history_was_readjusted(db.load_close(conn, sym), result):
+            result = fetch_prices(sym, full_start)
+    except Exception as e:  # noqa: BLE001 - the verdict goes on with the prices stored
+        return f"could not fetch new prices ({type(e).__name__}: {e})"
+    final = drop_incomplete_bars(result, sym)
+    if not final.empty:
+        db.upsert_prices(conn, final)
+    return None
+
+
+def _sec_cik(sec, agent, ticker) -> tuple[int | None, str]:
+    """A company's SEC number from SEC's ticker list (www.sec.gov, which wants a name and e-mail)."""
+    if not agent or "@" not in agent:
+        return None, ("its SEC number is not on file here, and looking it up needs SEC_USER_AGENT in .env "
+                      "(your name and e-mail, which SEC asks for)")
+    try:
+        reply = sec.get("https://www.sec.gov/files/company_tickers.json")
+    except Exception as e:  # noqa: BLE001 - reported in the verdict
+        return None, f"SEC's ticker list could not be read ({type(e).__name__})"
+    wanted = ticker.replace(".", "-").upper()
+    for row in ((reply.json() if reply is not None else {}) or {}).values():
+        if str(row.get("ticker", "")).upper() == wanted:
+            return int(row["cik_str"]), ""
+    return None, "SEC's ticker list has no company under this ticker"
+
+
+def _paper_status(conn, bot, ticker, close) -> str:
+    """Whether the paper account holds the stock, and whether a stop-loss cooldown bars it."""
+    parts = []
+    row = conn.execute("SELECT market_value, unrealized_plpc, ts FROM positions WHERE account = 'alpaca_paper' "
+                       "AND symbol = ?", (ticker,)).fetchone()
+    if row:
+        parts.append(f"holds ${row[0]:,.0f} of it ({row[1]:+.1%} since it bought; as of {row[2][:10]})")
+    else:
+        parts.append("does not hold it")
+    stopped = db.last_stop_date(conn, ticker)
+    if stopped and bot is not None:
+        cooldown = int(bot.risk["stop_cooldown_bars"])
+        left = cooldown - int((close.index > pd.Timestamp(stopped)).sum())
+        if left > 0:
+            parts.append(f"its stop-loss sold it on {stopped}, so it may not buy it back for {left} more "
+                         f"trading day(s)")
+        else:
+            parts.append(f"its stop-loss last sold it on {stopped}")
+    if bot is not None:
+        parts.append(f"it follows {bot.name}, which buys the {bot.top_n} stocks the {bot.model} model ranks "
+                     f"highest")
+    return "; ".join(parts) + "."
+
+
+def cmd_verdict(cfg, args):
+    """One verdict per stock: every signal, how much each has proven, SEC warnings, fixed rules.
+
+    Research, not advice: nothing trades on it. See tradebot/verdict.py for the rules."""
+    from tradebot import events, fundamentals, verdict
+    from tradebot.llm import DEFAULT_MODELS, GeminiLLM
+    from tradebot.news import AlpacaNews, select_items
+    from tradebot import research
+
+    vc = cfg.get("verdict")
+    if not vc:
+        sys.exit("config.yaml needs a `verdict` section.")
+    secrets = load_secrets()
+    agent = secrets["sec_user_agent"]
+    sec = fundamentals.Sec(agent)
+    conn = db.connect(cfg["db_path"])
+    db.init_db(conn)
+    mc = cfg["model"]
+    mconn = db.connect(mc["prices_path"]) if Path(mc["prices_path"]).exists() else None
+    tickers = paper_rank.read_ticker_map(ROOT / cfg["paper_bot"].get("tickers", "universes/sp500_2016_tickers_today.csv"))
+    to_2015 = {today: sym for sym, today in tickers.items()}
+    fc = cfg.get("fundamentals") or {}
+    links = fundamentals.read_links(fc["ciks"], fc.get("successors")) if fc.get("ciks") else {}
+    report_path = REPORTS / "model_test_report.md"
+    report = report_path.read_text(encoding="utf-8") if report_path.exists() else ""
+    try:
+        bot = paper_rank.followed_bot(cfg, cfg["paper_bot"]["follow"]) if cfg["paper_bot"].get("follow") else None
+    except ValueError:
+        bot = None
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+    # The earnings-release notes' pass mark, from the notes scored so far.
+    ec = cfg.get("events") or {}
+    econn, passed, pass_words = None, None, ""
+    if ec.get("path") and (ROOT / ec["path"]).exists():
+        econn = events.connect(str(ROOT / ec["path"]))
+        try:
+            notes = events.scored_notes(econn, mconn, conn, [int(h) for h in ec["horizons"]], cfg["benchmark"])
+            mark = events.pass_mark(notes, ec["test"])
+            passed, pass_words = mark["passed"], mark["verdict"]
+        except Exception as e:  # noqa: BLE001 - shown as "not proven"
+            pass_words = f"its test could not be read ({type(e).__name__})"
+
+    llm = None
+    with RunLog(LOGS / "verdict.log", f"verdict {' '.join(args.symbols)}") as say:
+        for asked in args.symbols:
+            ticker = asked.upper()
+            notes_out = []
+            if ticker not in to_2015 and ticker in tickers and tickers[ticker] != ticker:
+                notes_out.append(f"{ticker} now trades as {tickers[ticker]}, so this is about {tickers[ticker]}.")
+                ticker = tickers[ticker]
+            sym2015 = to_2015.get(ticker)
+
+            # Prices: the main database, brought up to date, else the model's own.
+            if not args.offline:
+                problem = _refresh_prices(cfg, conn, ticker)
+                if problem:
+                    notes_out.append(f"{problem}; the stored prices were used.")
+            close = db.load_close(conn, ticker)
+            if close.empty and mconn is not None and sym2015:
+                close = db.load_close(mconn, sym2015)
+            if close.empty:
+                say(f"{ticker}: no prices. Check the ticker, or run: python main.py fetch {ticker}")
+                say()
+                continue
+            as_of = close.index[-1].strftime("%Y-%m-%d")
+            spy_last = db.last_price_date(conn, cfg["benchmark"])
+            if spy_last and as_of < spy_last:
+                notes_out.append(f"its prices end on {as_of}, before {cfg['benchmark']}'s ({spy_last}).")
+
+            # The company's SEC filings.
+            facts = {"flag_days": vc["flag_days"], "price": verdict.price_facts(close)}
+            cik, why = None, ""
+            if sym2015:
+                cik = next(iter(events.companies(links, {sym2015: ticker}, today)), None)
+            if cik is None:
+                cik, why = _sec_cik(sec, agent, ticker)
+            doc = None
+            if cik is not None:
+                try:
+                    reply = sec.get(events.SUBMISSIONS_URL.format(cik=cik))
+                    doc = None if reply is None else reply.json()
+                    why = "" if doc else "SEC has no filings list for it"
+                except Exception as e:  # noqa: BLE001 - reported in the verdict
+                    why = f"SEC could not be reached ({type(e).__name__})"
+            if not doc:
+                facts.update(sec="not checked", sec_why=f"Not checked: {why}.")
+            warns = verdict.warnings(doc, today, int(vc["flag_days"])) if doc else []
+            company = (doc or {}).get("name") or ticker
+
+            # A fresh research note, if the last one is too old (one Gemini call).
+            if not args.no_llm:
+                latest = conn.execute("SELECT MAX(as_of) FROM research WHERE symbol = ? AND status = 'ok'",
+                                      (ticker,)).fetchone()[0]
+                since = (pd.Timestamp(today) - pd.Timedelta(days=int(vc["research_max_age_days"]))).strftime("%Y-%m-%d")
+                if not latest or latest < since:
+                    rc = cfg.get("research", {})
+                    try:
+                        llm = llm or GeminiLLM(secrets["gemini_key"], rc.get("models") or DEFAULT_MODELS,
+                                               rc.get("requests_per_minute", 5))
+                        news = AlpacaNews(secrets["alpaca_key"], secrets["alpaca_secret"])
+                        items = select_items(news.recent(ticker, datetime.now(timezone.utc)
+                                                         - timedelta(days=rc.get("news_lookback_days", 3))),
+                                             rc.get("max_news_items", 12))
+                        db.save_news(conn, items)
+                        note = research.research_symbol(conn, ticker, close, items, llm, periods_per_year(ticker))
+                        if note.status != "ok":
+                            notes_out.append(f"a new research note was asked for but not kept ({note.status}"
+                                             + (f": {note.detail}" if note.detail else "") + ").")
+                    except Exception as e:  # noqa: BLE001 - the verdict goes on without a new note
+                        notes_out.append(f"no new research note ({type(e).__name__}: {e}).")
+
+            signals = verdict.model_signals(mconn, list(mc["models"]), sym2015, int(mc["top_n"]), report,
+                                            float(vc["min_t"]))
+            signals.append(verdict.trend_signal(close, _strategy_params(cfg, "sma_crossover", ticker)))
+            signals.append(verdict.research_signal(conn, ticker, today, int(vc["research_max_age_days"])))
+            signals.append(verdict.earnings_signal(econn, ticker, today, int(vc["earnings_note_max_age_days"]),
+                                                   passed, pass_words))
+            choice, reason = verdict.decide(signals, warns, company)
+
+            facts["paper"] = _paper_status(conn, bot, ticker, close)
+            size = ""
+            if bot is not None:
+                cap, stop = float(bot.risk["max_position_pct"]), stop_loss_pct(bot.risk)
+                size = (f"The paper bot puts at most {cap:.0%} of the account in one stock and sells at "
+                        f"-{stop:.1%}, so a full stop-loss costs about {cap * stop:.1%} of the account.")
+                worst = facts["price"].get("worst one-month fall in the past year")
+                if worst:
+                    fall = -float(worst.strip("%")) / 100
+                    size += (f" This stock's worst one-month fall in the past year was {worst}: at a {cap:.0%} "
+                             f"position, a fall like that costs {cap * fall:.1%} of the account.")
+            changes = [f"{w.wait_for} ({w.form} filed {w.date})" for w in warns if w.serious and not w.resolved]
+            hint = verdict.next_earnings_hint(verdict.last_earnings(doc)) if doc else None
+            if hint:
+                changes.append(hint + "; the `events` step reads it when it is filed")
+            changes.append("a signal passing its pre-registered test (`model-test`, `events-score`): only "
+                           "then may it decide")
+            v = verdict.Verdict(ticker, company, as_of, choice, reason, signals, warns, facts, notes_out,
+                                changes, size)
+            text = verdict.render(v)
+            verdict.save(conn, v, text)
+            say(text)
+            say()
+
+
+def cmd_verdict_score(cfg, args):
+    """How the stored verdicts turned out: the return after each kind, minus SPY's."""
+    from tradebot import verdict
+
+    conn = db.connect(cfg["db_path"])
+    db.init_db(conn)
+    if not conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]:
+        print("No verdicts stored yet. Run: python main.py verdict TICKER")
+        return
+    bench = cfg["benchmark"]
+    horizons = [int(h) for h in cfg["verdict"]["horizons"]]
+    table = verdict.score(conn, lambda s: db.load_close(conn, s), db.load_close(conn, bench), horizons)
+    print(f"Return after each verdict, minus {bench}'s over the same days, {' and '.join(map(str, horizons))} "
+          "trading days on.")
+    print("Each verdict enters at the first close it could have traded at. One verdict per stock and price date.\n")
+    with pd.option_context("display.float_format", "{:+.2%}".format, "display.width", 160):
+        print(table.to_string(index=False))
+    print("\nVerdicts on the same stock a few days apart cover mostly the same days, so they are not separate")
+    print("evidence. The lean rows show whether the unproven signals, taken together, point the right way.")
 
 
 def cmd_news_archive(cfg, args):
@@ -1046,6 +1294,11 @@ def build_parser():
     ev = sub.add_parser("events", help="LLM reads new earnings releases filed with the SEC (advisory)")
     ev.add_argument("--find-only", action="store_true", help="look for new releases, read nothing")
     sub.add_parser("events-score", help="score the LLM's notes on earnings releases against later prices")
+    vd = sub.add_parser("verdict", help="a verdict on a stock from every signal, its SEC filings and fixed rules")
+    vd.add_argument("symbols", nargs="+")
+    vd.add_argument("--no-llm", action="store_true", help="do not ask Gemini for a new research note")
+    vd.add_argument("--offline", action="store_true", help="use the stored prices; fetch nothing new")
+    sub.add_parser("verdict-score", help="how past verdicts turned out against the benchmark")
     sub.add_parser("news-archive", help="download historical news for the news test (resumable)")
     sub.add_parser("news-test", help="walk-forward test: does past news predict the next session?")
     pp = sub.add_parser("paper"); pp.add_argument("--execute", action="store_true")
@@ -1085,6 +1338,7 @@ COMMANDS = {
     "signals": cmd_signals, "research": cmd_research, "research-score": cmd_research_score,
     "news-archive": cmd_news_archive, "news-test": cmd_news_test,
     "events": cmd_events, "events-score": cmd_events_score,
+    "verdict": cmd_verdict, "verdict-score": cmd_verdict_score,
     "paper": cmd_paper, "daily": cmd_daily,
     "log-trade": cmd_log_trade, "report": cmd_report,
     "league": cmd_league, "pause": cmd_pause, "resume": cmd_pause,

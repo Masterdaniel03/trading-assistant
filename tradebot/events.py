@@ -169,8 +169,12 @@ def earnings_filings(doc: dict | None, start: str, items: list[str]) -> list[dic
 
 
 def find_new(conn, sec, firms: dict[int, tuple[str, str]], start: str, items: list[str],
-             say: Callable[[str], None] = print) -> int:
-    """Look up every company's recent filings and store new earnings releases. Returns how many."""
+             say: Callable[[str], None] = print,
+             on_doc: Callable[[str, dict | None], None] | None = None) -> int:
+    """Look up every company's recent filings and store new earnings releases. Returns how many.
+
+    on_doc(ticker, filing list), if given, sees each company's filing list too (the verdict's
+    red-flag check uses it, so the filings are fetched once)."""
     known = {a for (a,) in conn.execute("SELECT accession FROM filings")}
     found, failed = 0, []
     now = db.now_utc()
@@ -181,6 +185,11 @@ def find_new(conn, sec, firms: dict[int, tuple[str, str]], start: str, items: li
             failed.append(f"{ticker} ({type(exc).__name__})")
             continue
         doc = None if reply is None else reply.json()
+        if on_doc is not None:
+            try:
+                on_doc(ticker, doc)
+            except Exception as exc:  # noqa: BLE001 - a side check must not stop the search
+                say(f"  {ticker}: the warning check failed ({type(exc).__name__}: {exc})")
         for filing in earnings_filings(doc, start, items):
             if filing["accession"] in known:
                 continue

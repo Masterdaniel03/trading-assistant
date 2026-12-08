@@ -12,6 +12,7 @@ bot's guards and logs apply exactly as they do in a scheduled run.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -333,6 +334,25 @@ with league_tab:
 
 # ---------------------------------------------------------------- signals and research
 with signals_tab:
+    st.markdown("**A verdict on one stock**")
+    st.caption("Gathers what every part of the project says about a stock, how much each part has proven, and the "
+               "warnings in the company's SEC filings, then applies fixed rules: hold off, buy, avoid or no clear "
+               "answer. It may ask Gemini for one news note. Research, not advice: nothing trades on it.")
+    with st.form("verdict"):
+        asked = st.text_input("Ticker", placeholder="e.g. NVDA").strip().upper()
+        if st.form_submit_button("Get a verdict") and asked:
+            if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", asked):
+                run_command(f"Verdict on {asked}", ["verdict", asked])
+                st.rerun()
+            else:
+                st.error("That does not look like a ticker.")
+    past = dd.recent_verdicts(conn)
+    if not past.empty:
+        st.dataframe(past, hide_index=True, width="stretch", column_config={
+            "written": st.column_config.DatetimeColumn("Written (New York)", format="MMM D, HH:mm"),
+            "symbol": "Stock", "verdict": "Verdict", "unproven_lean": "Unproven signals lean",
+            "prices_to": "Prices up to"})
+
     board = dd.signal_board(conn, bot["strategy"], cfg["watchlist"])
     st.markdown(f"**Latest view per symbol** (trend rule: `{bot['strategy']}`)")
     st.caption("The research notes are advisory. Nothing trades on them."
