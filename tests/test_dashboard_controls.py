@@ -200,3 +200,13 @@ def test_the_verdict_box_refuses_text_that_is_not_a_ticker(tmp_path, monkeypatch
     assert not page.exception
     assert [e.value for e in page.error] == ["That does not look like a ticker."]
     assert "last_action" not in page.session_state
+
+
+def test_the_latest_trade_plan_is_shown(tmp_path, monkeypatch):
+    page = open_page(tmp_path / "p.db", tmp_path, monkeypatch)
+    assert any("No plan yet" in i.value for i in page.info)
+    (tmp_path / "trade_plan.md").write_text("```text\nTRADE PLAN on prices up to 2026-12-18\n```\n", encoding="utf-8")
+    page = open_page(tmp_path / "p.db", tmp_path, monkeypatch)
+    assert any(e.label.startswith("Latest plan (made ") for e in page.expander)
+    assert any("TRADE PLAN on prices up to 2026-12-18" in m.value for m in page.markdown)
+    assert button(page, "Make a new plan")

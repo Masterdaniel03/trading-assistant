@@ -328,3 +328,5 @@ def test_the_daily_run_scores_the_model_before_the_paper_bot_follows_it():
     assert [step.args[0] for step in DAILY if step.weekly][-2:] == ["model-test", "kronos-test"]
     # Kronos scores after the paper account trades (it doesn't follow Kronos), before the league replays it
     assert order.index("paper") < order.index("kronos-score") < order.index("league")
+    # The trade plan reads the day's model scores and trades nothing, so it can come last
+    assert order[-1] == "plan" and order.index("model-score") < order.index("plan")

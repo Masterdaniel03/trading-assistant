@@ -73,6 +73,8 @@ python main.py fetch
 | `python main.py events-score` | Score those notes against later prices, with the pass mark fixed before the first note → `reports/events_report.md` |
 | `python main.py verdict NVDA [MORE...] [--no-llm] [--offline]` | A verdict on a stock (hold off, buy, avoid or no clear answer) from every signal in the project, how much each has proven, and the warnings in the company's SEC filings, with fixed rules (see [A verdict on one stock](#a-verdict-on-one-stock)). `--no-llm` asks Gemini for nothing; `--offline` fetches no new prices |
 | `python main.py verdict-score` | How past verdicts turned out: the return after each kind of verdict, minus SPY over the same days |
+| `python main.py plan [NVDA ...] [--account 25000] [--offline]` | A trade plan from the model the paper account follows: what to buy at the next open and the most to pay, the stop-loss price, when to re-check and sell, an estimated sale price with its range, and keep or sell for the stocks you logged with `log-trade` (see [Trade plan](#trade-plan)). Nothing is sent to a broker |
+| `python main.py plan-score` | How past plans turned out: what each kind of action earned against SPY, and whether the sale prices fell inside their estimated ranges |
 | `python main.py paper` | Dry run: shows orders the bot would send. The paper account follows the league bot named in `paper_bot.follow` (see [What the paper account follows](#what-the-paper-account-follows)) |
 | `python main.py paper --execute` | Sends those orders to Alpaca paper. Every run, dry or not, is appended to `logs/paper_trading.log`; the next run records what each earlier order filled at |
 | `python main.py model-fetch [--full]` | Download or refresh daily prices for the ranking model's 503-stock universe from Alpaca, into their own database |
@@ -169,6 +171,23 @@ The four ranking models share their inputs and mostly agree, so together they ca
 **SEC access.** The filing list comes from data.sec.gov and needs no e-mail. A stock outside the 2015 list has to be looked up in SEC's ticker list on www.sec.gov, which needs `SEC_USER_AGENT` in `.env`. Without it the verdict says the filings were not checked.
 
 Research, not advice: nothing trades on a verdict.
+
+## Trade plan
+A verdict says "no clear answer" until a signal passes its test, which may take a long time. `python main.py plan` answers a narrower question that it can always answer: *what would the paper account's own rules do?* It takes the model the paper account follows (`gbm`, through `rank-gbm-sized`) and turns it into actions with prices and dates.
+
+**What it shows.**
+- **Your holdings** (every trade logged with `log-trade`, at average cost): keep or sell, and why. The rule is the bot's: keep a stock while the model ranks it in its top 25; sell at the next open once it drops out, or once a close reaches the stop-loss price (37.5% under what you paid, the bot's stop for a 4% position). Given your account's value (`--account` or `plan.account_value`), it also says when a holding is over the 4% cap, and how many shares to sell to get back under it.
+- **A buy list** for the next open: the model's top 25, the most to pay (the last close plus one typical daily move; skip a stock that opens higher), the stop-loss price, and the re-check day. After the close on the re-check day, run it again: keep what is still on the list and sell the rest at the next open. A stock with a serious, unresolved SEC warning (the verdict's rule 1) is left out, and the next one takes its place.
+- **An estimated sale price** for each stock, with a range that 8 in 10 past cases fell inside, and how often past cases ended above their last close.
+- `plan NVDA` shows only the stocks you name.
+
+**Where the estimates come from.** The model's own past scores, from 2019 on, each made by a model trained only on earlier years. For every stock and day whose outcome is known, it measures how far the stock moved from that close to the open five trading days after buying, in units of the stock's typical daily move (the spread of its last 20 daily returns). Stocks are grouped by rank: the top 25, then fifths of the list. A stock's estimate is its group's middle move, scaled by its own typical move. The ranges are wide, because a week's move is mostly noise, and the model's edge, if it has one, is small next to it.
+
+**How much to trust it.** The plan prints the model's test record at the top. As of 2026-12-20, its top 25 beat holding every stock equally by about 5% a year after costs, with t = +1.04; a t of 2 would be convincing. It has not passed. So a plan is the project's best guess, not a proven edge. Two parts are new and untested: the most-to-pay limit and the SEC check. The rules and settings were written into `config.yaml` (`plan`) on 2026-12-20, before the first plan.
+
+**Scored forward.** Every plan is stored (one row per day, stock and action), and the daily run makes one after the league step. `plan-score` checks each plan once its sale open has passed. It reports what each kind of action earned from the buy open to the sale open, minus SPY over the same opens. A positive number on a "sell" row means selling was the wrong call. It also reports how often sale prices fell inside their ranges (about 80% if the estimates are honest) and above their estimates (about 50%).
+
+Research, not advice: nothing here sends an order.
 
 ## News test
 `python main.py news-test` asks one question: do headlines that were already public before the open predict how a stock does that day, relative to the others? It is research only and places no trades. The universe is the 30 Dow stocks as of 2020-01-01, fixed up front so the choice uses no hindsight.
@@ -322,7 +341,7 @@ An alert cannot be sent while the PC is off. The daily "all ok" message covers t
 - **Headline numbers:** account value, return since the first trade, SPY over the same days, the worst drop from a peak, and the Sharpe ratio (shown only after 20 trading days, because before that it is noise).
 - **Account value vs SPY buy and hold:** both lines start from the same dollar amount on the day of the first order, so they share one axis.
 - **Holdings and orders:** each holding's share of the account against its cap, its return since entry and how far it is from its stop-loss; every order with its status and fill price.
-- **Signals and research:** a box to get a verdict on any stock, and the latest verdicts; the bot's latest signal next to the latest research note for each symbol, whether they agree, and how past notes turned out.
+- **Signals and research:** the latest trade plan and a button to make a new one; a box to get a verdict on any stock, and the latest verdicts; the bot's latest signal next to the latest research note for each symbol, whether they agree, and how past notes turned out.
 - **Your own trades:** a form to log a trade, and manual trades valued at the latest close, next to what the same dollars would have made in SPY, split by whether you followed the AI.
 - **Backtests:** the walk-forward summary, the ranking model's test report and the news test report.
 
@@ -343,7 +362,7 @@ Everything shown comes from the local database. The broker-side numbers (balance
 - Never commit `.env`. Never give any key withdrawal permissions.
 
 ## Daily routine (automatic)
-`python main.py daily` runs the whole day in one go: `fetch`, `model-fetch`, `fundamentals-fetch` and `model-score`, then `paper --execute`, then `kronos-score`, `research`, `events` and `league`. The paper account follows the ranking model, so the model's scores come first; if they are behind, the paper bot only lets stop-loss exits through. The LLM steps come after trading, so they can never delay an order. On the last trading day of each week it also updates the news archive and re-runs `walk-forward`, `news-test`, `events-score`, `model-test` and `kronos-test`. It skips weekends and market holidays (using Alpaca's calendar). Each step runs separately, so one failure doesn't stop the rest. Everything is appended to `logs/daily_run.log`, each run is stored for the dashboard's run history, and a problem raises an alert.
+`python main.py daily` runs the whole day in one go: `fetch`, `model-fetch`, `fundamentals-fetch` and `model-score`, then `paper --execute`, then `kronos-score`, `research`, `events`, `league` and `plan`. The paper account follows the ranking model, so the model's scores come first; if they are behind, the paper bot only lets stop-loss exits through. The LLM steps come after trading, so they can never delay an order. On the last trading day of each week it also updates the news archive and re-runs `walk-forward`, `news-test`, `events-score`, `model-test` and `kronos-test`. It skips weekends and market holidays (using Alpaca's calendar). Each step runs separately, so one failure doesn't stop the rest. Everything is appended to `logs/daily_run.log`, each run is stored for the dashboard's run history, and a problem raises an alert.
 
 **Why 2:30 pm when the market opens at 6:30 am (Pacific)?** The strategies decide from daily closing prices, and the close is at 1:00 pm Pacific. The run happens after that, once the day's prices are final, and its orders wait at the broker and fill by themselves at the next open, 6:30 am. Running at 6:30 am instead would use the same closing prices, only 17 hours later.
 
@@ -370,6 +389,7 @@ The PC has to be on (or asleep, which Windows can wake it from). If it was off a
 - [x] A run record (commit, settings and stock-list fingerprints) on every test report
 - [x] The paper account follows our own ranking model (`rank-gbm-sized`), with today's tickers checked by price
 - [x] A verdict on one stock (`verdict`): every signal, what each has proven, the company's SEC warnings, fixed rules written down first; alerts on serious warnings for held stocks; scored forward (`verdict-score`)
+- [x] A trade plan (`plan`): the followed model's buy list with the most to pay, stop-loss and re-check dates, estimated sale prices from its own past picks, keep or sell for your holdings; scored forward (`plan-score`)
 - [ ] Phase 5: write-up of results (including what didn't work). Waits for a few months of live league and research-note records
 - [ ] Next test to pre-register: the same filing inputs against a one-to-three-month horizon, the scale at which value and quality effects were found
 - [ ] Test to pre-register: how much each company changes the wording of its 10-K and 10-Q from one filing to the next, against the next one to three months ("Lazy Prices", Cohen, Malloy and Nguyen, 2020). Text similarity needs no LLM, so it can be backtested over 2016 to 2026 without the LLM's memory problem

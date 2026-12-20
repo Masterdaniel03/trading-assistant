@@ -15,6 +15,8 @@
     python main.py events-score              # score those notes against later prices
     python main.py verdict NVDA [MORE...]    # buy / avoid / hold off / no clear answer, with every reason
     python main.py verdict-score             # how past verdicts turned out against SPY
+    python main.py plan [NVDA ...]           # buy list with prices and dates; keep or sell what you hold
+    python main.py plan-score                # how past plans turned out against SPY
     python main.py paper                     # dry run: show orders the bot WOULD place
     python main.py paper --execute           # actually send them to Alpaca paper
     python main.py model-fetch               # prices for the ranking model's wide universe (Alpaca)
@@ -510,6 +512,25 @@ def _sec_cik(sec, agent, ticker) -> tuple[int | None, str]:
     return None, "SEC's ticker list has no company under this ticker"
 
 
+def _sec_filings(sec, agent, links, sym2015, ticker, today) -> tuple[dict | None, str]:
+    """A company's SEC filings list (or None, and why not). The model's CIK list first, else SEC's ticker list."""
+    from tradebot import events
+
+    cik, why = None, ""
+    if sym2015:
+        cik = next(iter(events.companies(links, {sym2015: ticker}, today)), None)
+    if cik is None:
+        cik, why = _sec_cik(sec, agent, ticker)
+    if cik is None:
+        return None, why
+    try:
+        reply = sec.get(events.SUBMISSIONS_URL.format(cik=cik))
+        doc = None if reply is None else reply.json()
+        return doc, "" if doc else "SEC has no filings list for it"
+    except Exception as e:  # noqa: BLE001 - reported by the caller
+        return None, f"SEC could not be reached ({type(e).__name__})"
+
+
 def _paper_status(conn, bot, ticker, close) -> str:
     """Whether the paper account holds the stock, and whether a stop-loss cooldown bars it."""
     parts = []
@@ -606,19 +627,7 @@ def cmd_verdict(cfg, args):
 
             # The company's SEC filings.
             facts = {"flag_days": vc["flag_days"], "price": verdict.price_facts(close)}
-            cik, why = None, ""
-            if sym2015:
-                cik = next(iter(events.companies(links, {sym2015: ticker}, today)), None)
-            if cik is None:
-                cik, why = _sec_cik(sec, agent, ticker)
-            doc = None
-            if cik is not None:
-                try:
-                    reply = sec.get(events.SUBMISSIONS_URL.format(cik=cik))
-                    doc = None if reply is None else reply.json()
-                    why = "" if doc else "SEC has no filings list for it"
-                except Exception as e:  # noqa: BLE001 - reported in the verdict
-                    why = f"SEC could not be reached ({type(e).__name__})"
+            doc, why = _sec_filings(sec, agent, links, sym2015, ticker, today)
             if not doc:
                 facts.update(sec="not checked", sec_why=f"Not checked: {why}.")
             warns = verdict.warnings(doc, today, int(vc["flag_days"])) if doc else []
@@ -705,6 +714,203 @@ def cmd_verdict_score(cfg, args):
         print(table.to_string(index=False))
     print("\nVerdicts on the same stock a few days apart cover mostly the same days, so they are not separate")
     print("evidence. The lean rows show whether the unproven signals, taken together, point the right way.")
+
+
+def cmd_plan(cfg, args):
+    """A trade plan: a buy list with prices and dates, and keep or sell for your holdings (tradebot/plan.py).
+
+    Research, not advice: nothing here sends an order. Every plan is stored and scored later (`plan-score`)."""
+    from tradebot import fundamentals, modeldata, rankmodel, verdict
+    from tradebot import plan as tp
+    from tradebot.data import last_completed_session
+
+    pc = cfg.get("plan")
+    if not pc:
+        sys.exit("config.yaml needs a `plan` section.")
+    mc = cfg["model"]
+    if not Path(mc["prices_path"]).exists():
+        sys.exit("No model prices yet. Run: python main.py model-fetch, then python main.py model-score")
+    follow = cfg["paper_bot"].get("follow")
+    if not follow:
+        sys.exit("The plan copies the league bot the paper account follows (paper_bot.follow), and none is set.")
+    bot = paper_rank.followed_bot(cfg, follow)
+    conn = db.connect(cfg["db_path"])
+    db.init_db(conn)
+    mconn = db.connect(mc["prices_path"])
+    day = mconn.execute("SELECT MAX(date) FROM model_scores WHERE model = ?", (bot.model,)).fetchone()[0]
+    if not day:
+        sys.exit(f"No {bot.model} scores yet. Run: python main.py model-score")
+    account_value = args.account if args.account else pc.get("account_value")
+    settings = tp.Settings(bot.model, bot.name, bot.top_n, bot.rebalance_days, stop_loss_pct(bot.risk),
+                           float(bot.risk["max_position_pct"]), float(pc["entry_limit_sigmas"]),
+                           float(account_value) if account_value else None)
+    vol_days = int(pc["vol_days"])
+    now = tp.now_new_york()
+    today = now.date().isoformat()
+    tickers = paper_rank.read_ticker_map(ROOT / cfg["paper_bot"].get("tickers", "universes/sp500_2016_tickers_today.csv"))
+    to_2015 = {now_t: sym for sym, now_t in tickers.items()}
+    report_path = REPORTS / "model_test_report.md"
+    record = tp.model_row(report_path.read_text(encoding="utf-8"), bot.model) if report_path.exists() else None
+
+    with RunLog(LOGS / "plan.log", ("plan " + " ".join(args.symbols)).strip()) as say:
+        # Past picks -> estimates; today's scores -> ranks.
+        panels, _ = modeldata.load_clean_panels(mconn, mc.get("break_ratio"))
+        opens, closes = panels["open"], panels["close"]
+        scores = rankmodel.load_scores(mconn, bot.model)
+        cal = tp.calibrate(scores, opens, closes, settings.horizon, settings.top_n, vol_days,
+                           (float(pc["range"][0]), float(pc["range"][1])))
+        _, sigma = tp.moves(opens, closes, settings.horizon, vol_days)
+        latest = scores.loc[pd.Timestamp(day)].dropna().sort_values(ascending=False, kind="stable")
+        ranks = latest.rank(ascending=False, method="first").astype(int)
+        n = len(latest)
+
+        def model_facts(sym):
+            if sym is None or sym not in closes.columns:
+                return None, None, None, None
+            last, vol = closes.at[pd.Timestamp(day), sym], sigma.at[pd.Timestamp(day), sym]
+            rank = int(ranks[sym]) if sym in ranks.index else None
+            return rank, (n if rank else None), (float(last) if pd.notna(last) else None), \
+                (float(vol) if pd.notna(vol) else None)
+
+        def main_db_facts(ticker):
+            """A stock the model doesn't price: its closes from the main database."""
+            if not args.offline:
+                problem = _refresh_prices(cfg, conn, ticker)
+                if problem:
+                    return None, None, problem
+            close = db.load_close(conn, ticker).dropna()
+            if close.empty:
+                return None, None, f"no prices for {ticker} (check the ticker, or run: python main.py fetch {ticker})"
+            vol = close.pct_change().tail(vol_days).std() if len(close) > vol_days else float("nan")
+            note = "" if close.index[-1].strftime("%Y-%m-%d") == day else \
+                f"its price is from {close.index[-1]:%Y-%m-%d}, the model's from {day}."
+            return float(close.iloc[-1]), (float(vol) if pd.notna(vol) else None), note
+
+        # The trading days ahead: Alpaca's exchange calendar, else weekdays.
+        sessions, calendar_note = [], ""
+        if not args.offline:
+            try:
+                from tradebot.broker import AlpacaBroker
+                secrets = load_secrets()
+                sessions = AlpacaBroker(secrets["alpaca_key"], secrets["alpaca_secret"],
+                                        paper=secrets["alpaca_paper"]).trading_days(back=20, ahead=40)
+            except Exception as e:  # noqa: BLE001 - weekdays instead, and the plan says so
+                calendar_note = f"The exchange calendar could not be read ({type(e).__name__}). "
+        if not sessions:
+            sessions = sorted({*[d.strftime("%Y-%m-%d") for d in closes.index[-5:]], *tp.weekdays(day, 30)})
+            calendar_note += "The dates below count weekdays: a market holiday moves each one a day later."
+        entry = tp.entry_session(sessions, day, now)
+        plan = tp.Plan(day, now.strftime("%Y-%m-%d %H:%M New York time"), settings, cal, record,
+                       float(cfg["verdict"]["min_t"]), entry, tp.session_after(sessions, entry, settings.horizon - 1),
+                       tp.session_after(sessions, entry, settings.horizon), calendar_note.strip())
+        finished = last_completed_session([s for s in sessions if s <= today])
+        if finished and finished > day:
+            plan.notes.append(f"The model's scores are from {day}, but {finished} has finished since. Run "
+                              "`python main.py model-fetch` and `python main.py model-score` first.")
+
+        # SEC: the verdict's rule 1, for stocks the plan would buy.
+        sec_on = bool(pc.get("sec_check")) and not args.offline
+        if sec_on:
+            secrets = load_secrets()
+            agent = secrets["sec_user_agent"]
+            sec = fundamentals.Sec(agent)
+            fc = cfg.get("fundamentals") or {}
+            links = fundamentals.read_links(fc["ciks"], fc.get("successors")) if fc.get("ciks") else {}
+        unchecked = []
+
+        def sec_bar(sym2015, ticker) -> str:
+            if not sec_on:
+                return ""
+            doc, why = _sec_filings(sec, agent, links, sym2015, ticker, today)
+            if not doc:
+                unchecked.append(f"{ticker} ({why})")
+                return ""
+            serious = [w for w in verdict.warnings(doc, today, int(cfg["verdict"]["flag_days"]))
+                       if w.serious and not w.resolved]
+            if not serious:
+                return ""
+            w = serious[0]
+            return f"its SEC filings show {w.what} ({w.form}, {w.date}), not resolved; wait until {w.wait_for}"
+
+        def plan_for(ticker, sym2015, holding=None):
+            rank, count, last, vol = model_facts(sym2015)
+            note = ""
+            if last is None:
+                last, vol, note = main_db_facts(ticker)
+            barred = sec_bar(sym2015, ticker) if holding is None and rank and rank <= settings.top_n else ""
+            p = tp.make_plan(ticker, sym2015, rank, count, last, vol, settings, cal, holding, barred)
+            if note:
+                p.notes.append(note)
+            return p
+
+        held = {h.ticker: h for h in tp.holdings(conn, pc["account"])}
+        if args.symbols:
+            for asked in args.symbols:
+                ticker = asked.upper()
+                renamed = ticker not in to_2015 and ticker in tickers and tickers[ticker] != ticker
+                if renamed:
+                    ticker = tickers[ticker]
+                p = plan_for(ticker, to_2015.get(ticker), held.get(ticker))
+                if renamed:
+                    p.notes.append(f"{asked.upper()} now trades as {ticker}, so this is about {ticker}.")
+                (plan.holdings if ticker in held else plan.asked).append(p)
+        else:
+            plan.holdings = [plan_for(t, to_2015.get(t), h) for t, h in held.items()]
+            for sym in latest.index:
+                if len(plan.buys) >= settings.top_n:
+                    break
+                ticker = tickers.get(sym)
+                if ticker is None:
+                    plan.skipped.append(f"{sym} (#{ranks[sym]}): no known ticker today")
+                    continue
+                p = plan_for(ticker, sym)
+                if p.kind != "buy":
+                    plan.skipped.append(f"{ticker} (#{ranks[sym]}): {p.why}")
+                    continue
+                plan.buys.append(p)
+        if unchecked:
+            plan.notes.append("SEC filings could not be checked for " + "; ".join(unchecked) + ".")
+        if not sec_on and not args.symbols:
+            plan.notes.append("SEC filings were not checked (--offline or plan.sec_check is off).")
+
+        text = tp.render(plan)
+        say(text)
+        stored = tp.save(conn, plan, db.now_utc())
+        say(f"\nStored {stored} new plan row(s) for `python main.py plan-score`.")
+    if not args.symbols:
+        REPORTS.mkdir(exist_ok=True)
+        (REPORTS / "trade_plan.md").write_text("```text\n" + text + "\n```\n", encoding="utf-8")
+
+
+def cmd_plan_score(cfg, args):
+    """How stored trade plans turned out (tradebot/plan.py)."""
+    from tradebot import plan as tp
+
+    conn = db.connect(cfg["db_path"])
+    db.init_db(conn)
+    if not conn.execute("SELECT COUNT(*) FROM plans").fetchone()[0]:
+        print("No plans stored yet. Run: python main.py plan")
+        return
+    mpath = cfg["model"]["prices_path"]
+    mconn = db.connect(mpath) if Path(mpath).exists() else None
+
+    def opens_for(sym):
+        bars = db.load_ohlcv(mconn, [sym]) if mconn is not None else pd.DataFrame()
+        if bars.empty:
+            bars = db.load_ohlcv(conn, [sym])
+        return bars.set_index("date")["open"] if len(bars) else pd.Series(dtype=float)
+
+    bench = cfg["benchmark"]
+    table = tp.score(conn, opens_for, opens_for(bench))
+    if table.empty:
+        print("No plan can be scored yet: the open each one would sell at hasn't happened.")
+        return
+    print(f"How the stored plans turned out, from the buy open to the sale open, minus {bench} over the same opens.")
+    print("'sell' rows show what selling gave up: a positive number there means selling was the wrong call.\n")
+    with pd.option_context("display.float_format", "{:+.2%}".format, "display.width", 160):
+        print(table.to_string(index=False))
+    print("\nIf the estimates are honest, about 80% of sale prices fall inside their ranges and about 50% above "
+          "their estimates.\nPlans made on neighbouring days overlap, so they are not separate pieces of evidence.")
 
 
 def cmd_news_archive(cfg, args):
@@ -1351,6 +1557,11 @@ def build_parser():
     vd.add_argument("--no-llm", action="store_true", help="do not ask Gemini for a new research note")
     vd.add_argument("--offline", action="store_true", help="use the stored prices; fetch nothing new")
     sub.add_parser("verdict-score", help="how past verdicts turned out against the benchmark")
+    pl = sub.add_parser("plan", help="a buy list with prices and dates, and keep or sell for the stocks you hold")
+    pl.add_argument("symbols", nargs="*", help="only these stocks (default: your holdings and the buy list)")
+    pl.add_argument("--account", type=float, help="your account's total value in $, for position sizes")
+    pl.add_argument("--offline", action="store_true", help="use stored prices; no calendar, prices or SEC lookups")
+    sub.add_parser("plan-score", help="how past trade plans turned out against the benchmark")
     sub.add_parser("news-archive", help="download historical news for the news test (resumable)")
     sub.add_parser("news-test", help="walk-forward test: does past news predict the next session?")
     pp = sub.add_parser("paper"); pp.add_argument("--execute", action="store_true")
@@ -1383,7 +1594,7 @@ def build_parser():
     sub.add_parser("alert-test", help="send a test alert through every channel that is switched on")
     sub.add_parser("dashboard", help="start the web dashboard")
     sub.add_parser("daily", help="the whole day in one go: prices, model, paper --execute, research, events, "
-                                 "league (for the scheduled task)")
+                                 "league, plan (for the scheduled task)")
     return p
 
 
@@ -1394,6 +1605,7 @@ COMMANDS = {
     "news-archive": cmd_news_archive, "news-test": cmd_news_test,
     "events": cmd_events, "events-score": cmd_events_score,
     "verdict": cmd_verdict, "verdict-score": cmd_verdict_score,
+    "plan": cmd_plan, "plan-score": cmd_plan_score,
     "paper": cmd_paper, "daily": cmd_daily,
     "log-trade": cmd_log_trade, "report": cmd_report,
     "league": cmd_league, "pause": cmd_pause, "resume": cmd_pause,

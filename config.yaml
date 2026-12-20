@@ -82,6 +82,23 @@ verdict:
   min_t: 2.0                       # a signal is proven when its test's t-statistics reach this (see verdict.py)
   horizons: [5, 20]                # trading days after the verdict that `verdict-score` looks at
 
+# Trade plan (tradebot/plan.py): the model the paper account follows, turned into actions with prices and dates.
+#   python main.py plan            today's buy list, and a review of the stocks you hold (from `log-trade`)
+#   python main.py plan NVDA       the plan for particular stocks
+#   python main.py plan-score      how earlier plans turned out
+# Fixed 2026-12-20, before the first plan. The buy and sell rules are the followed league bot's
+# (paper_bot.follow): hold the top_n, buy at the next open, re-check every rebalance_days, sell at the
+# stop-loss or when a stock leaves the top_n. Two guards below are new and untested: the entry limit and
+# the SEC check. The estimated sell price comes from the model's own past picks (walk-forward scores
+# only): how far stocks at the same rank moved by the re-check, in units of each one's typical daily move.
+plan:
+  account: fidelity_manual         # whose holdings are reviewed (the trades logged with log-trade)
+  account_value: null              # your account's total value in $, for position sizes (or pass --account)
+  entry_limit_sigmas: 1.0          # don't pay more than the last close plus this many typical daily moves
+  vol_days: 20                     # typical daily move: the standard deviation of the last 20 daily returns
+  range: [0.1, 0.9]                # the estimated range: 8 in 10 past cases ended inside it
+  sec_check: true                  # leave out stocks with a serious SEC warning that is not resolved
+
 # News test (research only): does past news predict the next session's move?
 # The universe is the Dow 30 as it stood on the start date. Fixing the list up
 # front means the choice of stocks uses no hindsight about who did well later.

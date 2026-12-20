@@ -15,7 +15,7 @@ def recorder(codes=None):
 
 
 EVERY_DAY = ["fetch", "model-fetch", "fundamentals-fetch", "model-score", "paper", "kronos-score", "research",
-             "events", "league"]
+             "events", "league", "plan"]
 
 
 def test_a_normal_weekday_runs_its_steps_in_order_with_the_model_scored_before_trading(tmp_path):
@@ -54,7 +54,7 @@ def test_a_failed_step_does_not_stop_the_next_ones(tmp_path):
     assert calls == EVERY_DAY                                        # paper's own guards decide
     assert dict(results) == {"fetch prices": 1, "model prices": 0, "company filings (SEC)": 0, "model scores": 0,
                              "paper trading": 0, "Kronos scores": 0, "research notes (Gemini)": 1,
-                             "earnings releases (SEC + Gemini)": 0, "bot league": 0}
+                             "earnings releases (SEC + Gemini)": 0, "bot league": 0, "trade plan": 0}
     assert "problems in: fetch prices, research notes (Gemini)" in (
         tmp_path / "logs" / "daily_run.log").read_text(encoding="utf-8")
 

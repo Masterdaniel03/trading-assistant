@@ -334,6 +334,21 @@ with league_tab:
 
 # ---------------------------------------------------------------- signals and research
 with signals_tab:
+    st.markdown("**Trade plan**")
+    st.caption("The model the paper account follows, turned into actions: what to buy at the next open and the most "
+               "to pay, the stop-loss, when to re-check, an estimated sale price with its range, and keep or sell for "
+               "the stocks you logged. The model has not passed its test, so this is a best guess. Research, not "
+               "advice: nothing trades on it.")
+    if st.button("Make a new plan"):
+        run_command("Trade plan", ["plan"])
+        st.rerun()
+    plan_path = Path(os.environ.get("TRADEBOT_REPORTS") or ROOT / "reports") / "trade_plan.md"
+    if plan_path.exists():
+        with st.expander(f"Latest plan (made {pd.Timestamp(plan_path.stat().st_mtime, unit='s', tz='UTC').tz_convert('America/New_York'):%Y-%m-%d %H:%M} New York time)"):
+            st.markdown(plan_path.read_text(encoding="utf-8"))
+    else:
+        st.info("No plan yet. Press the button, or run: python main.py plan")
+
     st.markdown("**A verdict on one stock**")
     st.caption("Gathers what every part of the project says about a stock, how much each part has proven, and the "
                "warnings in the company's SEC filings, then applies fixed rules: hold off, buy, avoid or no clear "

@@ -120,8 +120,8 @@ def test_every_run_is_recorded_with_its_steps(conn, tmp_path):
     steps = json.loads(run["steps"])
     assert [s["name"] for s in steps] == ["fetch prices", "model prices", "company filings (SEC)", "model scores",
                                           "paper trading", "Kronos scores", "research notes (Gemini)",
-                                          "earnings releases (SEC + Gemini)", "bot league"]
-    assert [s["code"] for s in steps] == [0, 0, 0, 0, 0, 0, 1, 0, 0] and "last line of research" in steps[6]["output"]
+                                          "earnings releases (SEC + Gemini)", "bot league", "trade plan"]
+    assert [s["code"] for s in steps] == [0, 0, 0, 0, 0, 0, 1, 0, 0, 0] and "last line of research" in steps[6]["output"]
 
 
 def test_a_day_that_is_not_a_trading_day_records_nothing(conn, tmp_path):

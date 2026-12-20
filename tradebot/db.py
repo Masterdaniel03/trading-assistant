@@ -179,6 +179,30 @@ CREATE TABLE IF NOT EXISTS verdicts (
     signals     TEXT,              -- JSON list of what each signal said
     text        TEXT NOT NULL      -- the verdict as shown
 );
+-- One row per stock in each trade plan (tradebot/plan.py), kept so plans can be scored on later prices.
+CREATE TABLE IF NOT EXISTS plans (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           TEXT NOT NULL,     -- when it was made, UTC
+    as_of        TEXT NOT NULL,     -- the latest close it used
+    model        TEXT NOT NULL,
+    ticker       TEXT NOT NULL,     -- today's ticker
+    model_symbol TEXT,              -- the model's (2015) ticker
+    kind         TEXT NOT NULL,     -- buy | keep | sell | look | none
+    rank         INTEGER,
+    n            INTEGER,
+    last_close   REAL,
+    entry        TEXT,              -- the open to buy at
+    recheck      TEXT,              -- the close after which it is re-checked
+    sell_on      TEXT,              -- the open it would be sold at, and the estimate's date
+    limit_price  REAL,
+    stop         REAL,
+    est_low      REAL,
+    est_mid      REAL,
+    est_high     REAL,
+    qty          REAL,              -- holdings: shares and average cost
+    avg_cost     REAL,
+    UNIQUE (as_of, model, ticker, kind)
+);
 CREATE TABLE IF NOT EXISTS league_positions (
     bot TEXT NOT NULL, symbol TEXT NOT NULL, qty REAL NOT NULL, entry_price REAL,
     last_price REAL, value REAL NOT NULL,
