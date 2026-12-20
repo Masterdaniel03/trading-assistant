@@ -140,6 +140,36 @@ def test_a_top_stock_is_a_buy_with_a_limit_and_a_stop_unless_it_is_barred():
     assert low.kind == "look" and "the rule buys only the top 2" in low.why
 
 
+def test_a_stock_that_might_disappear_is_not_bought_and_a_held_one_gets_a_warning():
+    s = tp.Settings(**{**SETTINGS.__dict__, "min_price": 5.0, "max_fall": 0.8})
+    cheap = tp.make_plan("GT", "GT", 1, 390, 2.99, 0.03, s, CAL, high_3y=10.0)
+    assert cheap.kind == "look" and "might disappear: its price ($2.99) is under $5" in cheap.why
+    fallen = tp.make_plan("ABC", "ABC", 1, 390, 15.0, 0.03, s, CAL, high_3y=100.0)
+    assert fallen.kind == "look" and "85% under its highest close of the last 3 years ($100.00)" in fallen.why
+    fine = tp.make_plan("ABC", "ABC", 1, 390, 25.0, 0.03, s, CAL, high_3y=100.0)
+    assert fine.kind == "buy"
+    held = tp.make_plan("GT", "GT", 1, 390, 2.99, 0.03, s, CAL, tp.Holding("GT", 10, 2.5, "2026-12-01"), high_3y=10.0)
+    assert held.kind == "keep" and "Warning sign of a company in trouble" in held.notes[0]
+    assert tp.disappear_risk(2.99, 10.0, SETTINGS) == ""            # rule 5 off: no warning
+
+
+def test_without_a_position_cap_buys_are_equal_shares_and_holdings_show_their_stop_loss_cost():
+    s = tp.Settings(**{**SETTINGS.__dict__, "cap": None, "account_value": 8000.0})
+    p = tp.make_plan("NVDA", "NVDA", 106, 390, 141.22, 0.03, s, CAL, holding())
+    assert "88% of your $8,000 account (you chose no per-stock limit)" in p.size and "trim" not in p.size
+    assert "would cost about $3,093.88, 39% of the account" in p.size
+    buy = tp.make_plan("GILD", "GILD", 1, 390, 100.0, 0.02, s, CAL)
+    assert tp.buy_amount(s) == 4000.0 and "about $4,000 (50% of your account)" in buy.size   # top_n = 2
+    assert tp.buy_amount(tp.Settings(**{**s.__dict__, "cap": 0.04})) == 320.0
+
+
+def test_a_stock_left_out_is_replaced_by_the_next_best():
+    s = tp.Settings(**{**SETTINGS.__dict__, "min_price": 5.0})
+    nxt = tp.make_plan("XOM", "XOM", 3, 390, 100.0, 0.02, s, CAL, replaces=True)
+    assert nxt.kind == "buy" and "takes the place of a higher stock left out" in nxt.why
+    assert tp.make_plan("XOM", "XOM", 3, 390, 100.0, 0.02, s, CAL).kind == "look"
+
+
 def test_the_model_record_is_read_from_the_test_report():
     report = ("| Model | Days | Rank IC | t | Days positive | Top 25 vs all, before costs /yr | After costs /yr | t | x |\n"
               "|---|---|---|---|---|---|---|---|---|\n| gbm | 1997 | +0.0200 | +1.79 | 54% | +8.0% | +5.3% | +1.04 | 59% |\n")
@@ -222,7 +252,7 @@ def test_asking_about_one_stock_shows_only_it(setup):
     text = run_plan(setup, "s01", account=10000)
     assert "THE STOCKS YOU ASKED ABOUT" in text and "S01: BUY at the next open" in text
     assert "BUY LIST" not in text and "YOUR HOLDINGS" not in text
-    assert "up to $400 (4% of your account)" in text
+    assert "about $400 (4% of your account)" in text
 
 
 def test_plans_are_scored_on_the_opens_they_name(setup):
@@ -261,5 +291,6 @@ def test_the_real_config_has_the_plan_settings_and_follows_a_rank_bot():
     cfg = load_config()
     pc = cfg["plan"]
     assert pc["account"] == "fidelity_manual" and pc["range"] == [0.1, 0.9] and pc["vol_days"] == 20
+    assert pc["min_price"] == 5.0 and pc["max_fall_3y"] == 0.8      # never buy a stock that might disappear
     bot = main.paper_rank.followed_bot(cfg, cfg["paper_bot"]["follow"])
     assert bot.model and bot.top_n == 25 and bot.rebalance_days == 5

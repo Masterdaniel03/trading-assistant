@@ -24,6 +24,16 @@ settings were written into config.yaml (`plan`) on 2026-12-20, before the first 
    times the square root of the holding days). Stocks are grouped by where the model ranked them: its
    top_n, then fifths of the list. A stock's estimate is the middle of its group's past moves, scaled by
    its own typical move, and its range the group's `range` percentiles (8 in 10 past cases inside).
+5. Not a stock that might just disappear (added 2026-12-20 at the user's request, before any plan used it):
+   no buy whose last close is under `min_price`, or more than `max_fall` under its highest close of the
+   last three years (about 756 trading days). Both are common warning signs of a company in trouble; with
+   rule 1's SEC check (bankruptcy, delisting notice, late reports, unreliable accounts) they are the
+   guard. A holding that shows one gets a warning; the keep-or-sell rule is unchanged.
+
+Position size. With `position_cap` on, the bot's cap applies (at most max_position_pct of the account in
+one stock, and a holding above it is trimmed). The user turned it off for their own account on 2026-12-20:
+the plan then splits the buy list into equal amounts and shows what a holding's stop-loss would cost the
+whole account, but advises no trim. The paper account keeps its cap either way.
 
 Point in time. A plan uses prices and model scores up to the latest scored close; the model's scores
 come from walk-forward models trained only on earlier years (tradebot/rankmodel.py). The estimates use
@@ -45,6 +55,7 @@ import pandas as pd
 
 BUCKETS = ["top", "1", "2", "3", "4", "5"]
 MARKET_OPEN = time(9, 30)
+THREE_YEARS = 756                    # trading days, for rule 5
 
 
 def bucket_words(bucket: str, top_n: int) -> str:
@@ -180,9 +191,24 @@ class Settings:
     top_n: int
     horizon: int                     # trading days between re-checks
     stop_pct: float                  # sell this far under the price paid
-    cap: float                       # most of the account in one stock
+    cap: float | None                # most of the account in one stock; None = no per-stock limit
     limit_sigmas: float
     account_value: float | None = None
+    min_price: float = 0.0           # rule 5: no buy under this price
+    max_fall: float | None = None    # rule 5: no buy this far under its 3-year high
+
+
+def disappear_risk(last_close: float | None, high_3y: float | None, s: Settings) -> str:
+    """Rule 5: a warning sign that the company may be failing, in words, or "" if none."""
+    if last_close is None or not np.isfinite(last_close):
+        return ""
+    if s.min_price and last_close < s.min_price:
+        return (f"its price (${last_close:,.2f}) is under ${s.min_price:g}; shares this cheap are more often "
+                "companies in trouble")
+    if s.max_fall and high_3y and np.isfinite(high_3y) and last_close < high_3y * (1 - s.max_fall):
+        return (f"it is {1 - last_close / high_3y:.0%} under its highest close of the last 3 years "
+                f"(${high_3y:,.2f}); a fall of more than {s.max_fall:.0%} is a common sign of a company in trouble")
+    return ""
 
 
 @dataclass
@@ -207,10 +233,13 @@ class StockPlan:
 
 def make_plan(ticker: str, model_symbol: str | None, rank: int | None, n: int | None, last_close: float | None,
               sigma: float | None, s: Settings, cal: Calibration, holding: Holding | None = None,
-              barred: str = "") -> StockPlan:
-    """Apply the rules (module docstring) to one stock. `barred`: why it may not be bought (e.g. an SEC warning)."""
+              barred: str = "", high_3y: float | None = None, replaces: bool = False) -> StockPlan:
+    """Apply the rules (module docstring) to one stock. `barred`: why it may not be bought (e.g. an SEC
+    warning). `high_3y`: its highest close of the last three years, for rule 5. `replaces`: it is below the
+    top_n but takes the place of a higher stock left out of the buy list (rule 1)."""
     p = StockPlan(ticker, model_symbol, "look", "", "", rank, n, last_close, sigma)
     have_price = last_close is not None and np.isfinite(last_close)
+    risk = disappear_risk(last_close, high_3y, s)
     ranked = rank is not None and n
     if ranked and have_price and sigma is not None:
         p.est = cal.estimate(bucket_of(rank, n, s.top_n), last_close, sigma)
@@ -233,9 +262,15 @@ def make_plan(ticker: str, model_symbol: str | None, rank: int | None, n: int | 
             p.kind, p.action = "sell", "SELL at the next open"
             p.why = (f"{where}; the rule holds only the top {s.top_n}, so {s.bot} would not hold it. "
                      f"If you keep it anyway, the stop-loss is ${p.stop:,.2f} and the next re-check is below")
+        if risk:
+            p.notes.append(f"Warning sign of a company in trouble: {risk}.")
         if s.account_value and have_price:
             weight = holding.qty * last_close / s.account_value
-            if weight > s.cap + 1e-9:
+            if s.cap is None:
+                p.size = (f"it is {weight:.0%} of your ${s.account_value:,.0f} account (you chose no per-stock limit). "
+                          f"A fall to the stop-loss would cost about {_money(holding.qty * (last_close - p.stop))}, "
+                          f"{holding.qty * (last_close - p.stop) / s.account_value:.0%} of the account")
+            elif weight > s.cap + 1e-9:
                 most = int(s.cap * s.account_value // last_close)
                 p.size = (f"it is {weight:.0%} of your account, over the {s.cap:.0%} cap: to stay within it hold at "
                           f"most {most} shares (sell {holding.qty - most:g})")
@@ -246,16 +281,25 @@ def make_plan(ticker: str, model_symbol: str | None, rank: int | None, n: int | 
     if have_price:
         p.limit = last_close + s.limit_sigmas * sigma * last_close if sigma is not None and np.isfinite(sigma) else None
         p.stop = last_close * (1 - s.stop_pct)
-    if ranked and rank <= s.top_n and not barred and have_price:
+    barred = barred or (f"left out so as not to buy a stock that might disappear: {risk}" if risk else "")
+    if ranked and (rank <= s.top_n or replaces) and not barred and have_price:
         p.kind, p.action = "buy", "BUY at the next open"
-        p.why = f"{where}, inside the top {s.top_n}"
+        p.why = f"{where}, inside the top {s.top_n}" if rank <= s.top_n else \
+            f"{where}; it takes the place of a higher stock left out"
     else:
         p.kind, p.action = "look", "NOT A BUY today"
         p.why = barred or where + (f"; the rule buys only the top {s.top_n}" if ranked else "")
     if s.account_value and have_price and p.kind == "buy":
-        dollars = s.cap * s.account_value
-        p.size = f"up to ${dollars:,.0f} ({s.cap:.0%} of your account), about {int(dollars // (p.limit or last_close))} shares"
+        dollars = buy_amount(s)
+        p.size = (f"about ${dollars:,.0f} ({dollars / s.account_value:.0%} of your account), "
+                  f"{dollars / (p.limit or last_close):.2f} shares at the most-to-pay price")
     return p
+
+
+def buy_amount(s: Settings) -> float:
+    """Dollars per stock on the buy list: an equal share of the account, never above the cap if there is one."""
+    equal = s.account_value / s.top_n
+    return min(equal, s.cap * s.account_value) if s.cap else equal
 
 
 # ---------------------------------------------------------------- the model's record
@@ -376,7 +420,8 @@ def render(plan: Plan, width: int = 100) -> str:
             lines += ["  " + l for l in _stock_block(p, plan, width - 2)] + [""]
     if plan.buys:
         lines.append(f"BUY LIST for the open on {plan.entry or 'the next trading day'} "
-                     f"({len(plan.buys)} stocks, equal amounts, at most {s.cap:.0%} of your account each)")
+                     f"({len(plan.buys)} stocks, equal amounts" + (f", at most {s.cap:.0%} of your account each)"
+                                                                   if s.cap else ")"))
         head = f"  {'rank':>4}  {'ticker':<7}{'last close':>11}{'pay at most':>13}{'stop ~':>11}{'estimate':>11}   8 in 10 past cases"
         lines += [head, "  " + "-" * (len(head) - 2)]
         for p in plan.buys:
@@ -393,8 +438,8 @@ def render(plan: Plan, width: int = 100) -> str:
                         f"{s.top_n} picks, {plan.cal.buckets.get('top', {}).get('up', float('nan')):.0%} were above "
                         "their last close by then.", width, "  ", "  ")]
         if s.account_value:
-            each = s.cap * s.account_value
-            lines.append(_wrap(f"With an account of ${s.account_value:,.0f}: about ${each:,.0f} in each.", width, "  ", "  "))
+            lines.append(_wrap(f"With an account of ${s.account_value:,.0f}: about ${buy_amount(s):,.0f} in each "
+                               "(fractional shares if your broker allows them).", width, "  ", "  "))
         else:
             lines.append(_wrap("Set plan.account_value in config.yaml (or pass --account) to see dollar amounts.",
                                width, "  ", "  "))

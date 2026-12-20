@@ -742,8 +742,10 @@ def cmd_plan(cfg, args):
         sys.exit(f"No {bot.model} scores yet. Run: python main.py model-score")
     account_value = args.account if args.account else pc.get("account_value")
     settings = tp.Settings(bot.model, bot.name, bot.top_n, bot.rebalance_days, stop_loss_pct(bot.risk),
-                           float(bot.risk["max_position_pct"]), float(pc["entry_limit_sigmas"]),
-                           float(account_value) if account_value else None)
+                           float(bot.risk["max_position_pct"]) if pc.get("position_cap", True) else None,
+                           float(pc["entry_limit_sigmas"]), float(account_value) if account_value else None,
+                           float(pc.get("min_price") or 0.0),
+                           float(pc["max_fall_3y"]) if pc.get("max_fall_3y") else None)
     vol_days = int(pc["vol_days"])
     now = tp.now_new_york()
     today = now.date().isoformat()
@@ -760,31 +762,33 @@ def cmd_plan(cfg, args):
         cal = tp.calibrate(scores, opens, closes, settings.horizon, settings.top_n, vol_days,
                            (float(pc["range"][0]), float(pc["range"][1])))
         _, sigma = tp.moves(opens, closes, settings.horizon, vol_days)
+        high_3y = closes.loc[:pd.Timestamp(day)].tail(tp.THREE_YEARS).max()
         latest = scores.loc[pd.Timestamp(day)].dropna().sort_values(ascending=False, kind="stable")
         ranks = latest.rank(ascending=False, method="first").astype(int)
         n = len(latest)
 
         def model_facts(sym):
             if sym is None or sym not in closes.columns:
-                return None, None, None, None
+                return None, None, None, None, None
             last, vol = closes.at[pd.Timestamp(day), sym], sigma.at[pd.Timestamp(day), sym]
             rank = int(ranks[sym]) if sym in ranks.index else None
             return rank, (n if rank else None), (float(last) if pd.notna(last) else None), \
-                (float(vol) if pd.notna(vol) else None)
+                (float(vol) if pd.notna(vol) else None), float(high_3y[sym])
 
         def main_db_facts(ticker):
             """A stock the model doesn't price: its closes from the main database."""
             if not args.offline:
                 problem = _refresh_prices(cfg, conn, ticker)
                 if problem:
-                    return None, None, problem
+                    return None, None, None, problem
             close = db.load_close(conn, ticker).dropna()
             if close.empty:
-                return None, None, f"no prices for {ticker} (check the ticker, or run: python main.py fetch {ticker})"
+                return None, None, None, f"no prices for {ticker} (check the ticker, or run: python main.py fetch {ticker})"
             vol = close.pct_change().tail(vol_days).std() if len(close) > vol_days else float("nan")
             note = "" if close.index[-1].strftime("%Y-%m-%d") == day else \
                 f"its price is from {close.index[-1]:%Y-%m-%d}, the model's from {day}."
-            return float(close.iloc[-1]), (float(vol) if pd.notna(vol) else None), note
+            return float(close.iloc[-1]), (float(vol) if pd.notna(vol) else None), \
+                float(close.tail(tp.THREE_YEARS).max()), note
 
         # The trading days ahead: Alpaca's exchange calendar, else weekdays.
         sessions, calendar_note = [], ""
@@ -832,13 +836,14 @@ def cmd_plan(cfg, args):
             w = serious[0]
             return f"its SEC filings show {w.what} ({w.form}, {w.date}), not resolved; wait until {w.wait_for}"
 
-        def plan_for(ticker, sym2015, holding=None):
-            rank, count, last, vol = model_facts(sym2015)
+        def plan_for(ticker, sym2015, holding=None, replaces=False):
+            rank, count, last, vol, high = model_facts(sym2015)
             note = ""
             if last is None:
-                last, vol, note = main_db_facts(ticker)
-            barred = sec_bar(sym2015, ticker) if holding is None and rank and rank <= settings.top_n else ""
-            p = tp.make_plan(ticker, sym2015, rank, count, last, vol, settings, cal, holding, barred)
+                last, vol, high, note = main_db_facts(ticker)
+            wanted = holding is None and rank and (rank <= settings.top_n or replaces)
+            barred = sec_bar(sym2015, ticker) if wanted else ""
+            p = tp.make_plan(ticker, sym2015, rank, count, last, vol, settings, cal, holding, barred, high, replaces)
             if note:
                 p.notes.append(note)
             return p
@@ -863,7 +868,7 @@ def cmd_plan(cfg, args):
                 if ticker is None:
                     plan.skipped.append(f"{sym} (#{ranks[sym]}): no known ticker today")
                     continue
-                p = plan_for(ticker, sym)
+                p = plan_for(ticker, sym, replaces=True)   # below the top_n only once a higher one is left out
                 if p.kind != "buy":
                     plan.skipped.append(f"{ticker} (#{ranks[sym]}): {p.why}")
                     continue

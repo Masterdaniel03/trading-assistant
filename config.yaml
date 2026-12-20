@@ -93,7 +93,11 @@ verdict:
 # only): how far stocks at the same rank moved by the re-check, in units of each one's typical daily move.
 plan:
   account: fidelity_manual         # whose holdings are reviewed (the trades logged with log-trade)
-  account_value: null              # your account's total value in $, for position sizes (or pass --account)
+  account_value: 8000               # your account's total value in $ (set 2026-12-20 by you; or pass --account)
+  # Set 2026-12-20 at your request, for your own account only (the paper account keeps its 4% cap):
+  position_cap: false              # no per-stock limit: equal amounts across the buy list, no trim advice
+  min_price: 5.0                   # "not a stock that will just disappear": no buys under $5 ...
+  max_fall_3y: 0.8                 # ... or more than 80% under the highest close of the last 3 years
   entry_limit_sigmas: 1.0          # don't pay more than the last close plus this many typical daily moves
   vol_days: 20                     # typical daily move: the standard deviation of the last 20 daily returns
   range: [0.1, 0.9]                # the estimated range: 8 in 10 past cases ended inside it
