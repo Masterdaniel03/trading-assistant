@@ -467,6 +467,14 @@ with tests_tab:
             st.markdown(plain(ranking.read_text(encoding="utf-8")))
     else:
         st.info("Not run yet. Run `python main.py model-fetch`, then `python main.py model-test`.")
+    kronos = reports / "kronos_test_report.md"
+    st.markdown("**Kronos test** (can a model trained on other markets' candlesticks rank next week's winners? "
+                "Scored only from July 2024, after its training data ends)")
+    if kronos.exists():
+        with st.expander("Show the full report"):
+            st.markdown(plain(kronos.read_text(encoding="utf-8")))
+    else:
+        st.info("Not run yet. Run `python main.py kronos-score`, then `python main.py kronos-test`.")
     news = reports / "news_test_report.md"
     st.markdown("**News test** (do headlines predict the next session?)")
     if news.exists():

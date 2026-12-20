@@ -12,4 +12,9 @@ lxml>=5.0               # scripts/build_universe.py reads a table from a web pag
 streamlit>=1.40
 pyarrow!=26.0.1            # 26.0.1: its _acero DLL is blocked by Windows Smart App Control on this PC (pulled in by pandas/streamlit)
 matplotlib>=3.7
+huggingface_hub>=0.30     # downloads the Kronos weights (tradebot/kronos_numpy.py)
+safetensors>=0.4          # reads them
 pytest>=8.0
+# Optional, for the test that checks the NumPy Kronos against the authors' PyTorch code:
+#   pip install "torch==2.15.0+cpu" --index-url https://download.pytorch.org/whl/cpu   (2.16 is blocked by Smart App Control here)
+#   pip install einops tqdm

@@ -325,4 +325,6 @@ def test_the_daily_run_scores_the_model_before_the_paper_bot_follows_it():
     assert order.index("model-fetch") < order.index("model-score") < order.index("paper") < order.index("league")
     assert order.index("paper") < order.index("research") and order.index("paper") < order.index("events")
     assert order.index("model-fetch") < order.index("fundamentals-fetch") < order.index("model-score")
-    assert [step.args[0] for step in DAILY if step.weekly][-1] == "model-test"
+    assert [step.args[0] for step in DAILY if step.weekly][-2:] == ["model-test", "kronos-test"]
+    # Kronos scores after the paper account trades (it doesn't follow Kronos), before the league replays it
+    assert order.index("paper") < order.index("kronos-score") < order.index("league")

@@ -188,31 +188,34 @@ def model_record(report: str, model: str) -> tuple[float, float, float] | None:
 
 
 def model_signals(mconn, models: list[str], symbol: str | None, top_n: int, report: str,
-                  min_t: float) -> list[Signal]:
-    """Where each ranking model puts the stock on its latest scored day."""
+                  min_t: float, test_command: str = "model-test", label: str = "{name} ranking model") -> list[Signal]:
+    """Where each ranking model puts the stock on its latest scored day. `label` names the signal; the
+    ranking models' labels end in "ranking model", which is how `votes` groups them."""
     out = []
     latest_prices = mconn.execute("SELECT MAX(date) FROM prices").fetchone()[0] if mconn else None
     for name in models:
         record = model_record(report, name)
         proven = bool(record and record[1] >= min_t and record[2] >= min_t)
-        words = ("no test report yet (python main.py model-test)" if record is None else
+        words = (f"no test report yet (python main.py {test_command})" if record is None else
                  f"{'proven' if proven else 'not proven'}: ranking skill t = {record[1]:+.2f}, top {top_n} "
                  f"after costs t = {record[2]:+.2f} (both need {min_t:g})")
         day = mconn.execute("SELECT MAX(date) FROM model_scores WHERE model = ?", (name,)).fetchone()[0] if mconn else None
+        title = label.format(name=name)
         if not day or not symbol:
-            out.append(Signal(f"{name} ranking model", "no score: not in the model's universe", 0, proven, words, False))
+            out.append(Signal(title, "no score: not in the model's universe" if not symbol else "no scores yet",
+                              0, proven, words, False))
             continue
         scores = pd.Series(dict(mconn.execute("SELECT symbol, score FROM model_scores WHERE model = ? AND date = ?",
                                               (name, day))))
         if symbol not in scores:
-            out.append(Signal(f"{name} ranking model", f"no score on {day}", 0, proven, words, False))
+            out.append(Signal(title, f"no score on {day}", 0, proven, words, False))
             continue
         rank, n = int(scores.rank(ascending=False, method="first")[symbol]), len(scores)
         lean = 1 if rank <= top_n else -1 if rank > n - top_n else 0
         says = f"{LEAN_WORD[lean]}: #{rank} of {n} (the top {top_n} are bought)"
         if latest_prices and day < latest_prices:
             says += f"; scores of {day}, older than the latest prices"
-        out.append(Signal(f"{name} ranking model", says, lean, proven, words))
+        out.append(Signal(title, says, lean, proven, words))
     return out
 
 

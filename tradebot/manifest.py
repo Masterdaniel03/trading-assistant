@@ -35,6 +35,8 @@ from tradebot.config import ROOT
 # The parts of config.yaml each test reads. A dotted name is a single key inside a section.
 SETTINGS = {
     "model-test": ("model", "fundamentals", "backtest.cost_bps"),
+    "kronos-test": ("kronos", "model.universe", "model.horizon_days", "model.top_n", "model.break_ratio",
+                    "backtest.cost_bps"),
     "news-test": ("news_test", "backtest.cost_bps"),
     "events-score": ("events", "research.models"),
     "walk-forward": ("walk_forward", "backtest", "risk.max_risk_per_position_pct", "risk.max_position_pct",

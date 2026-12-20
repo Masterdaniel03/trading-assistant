@@ -135,6 +135,33 @@ model:
     gbm-fund: {kind: gbm, inputs: [price, fundamentals], max_iter: 200, learning_rate: 0.03,
                max_leaf_nodes: 16, min_samples_leaf: 500, l2_regularization: 1.0}
 
+# Kronos (tradebot/kronos_model.py): a model trained by its authors on candlesticks from 45 exchanges
+# (Shi et al. 2025, arXiv:2508.02739), used as one more stock ranker on the model's universe. Not
+# trained or tuned here. Its training data ends June 2024, so it is scored only from July 2024 on.
+# Fixed 2026-12-19, before the first score. The forecast settings are the paper's for its own
+# stock-picking test (90-day look-back, 10-day forecast, temperature 0.6, top-p 0.9, 10 paths).
+#   python main.py kronos-score    score the days not scored yet (the first run takes hours)
+#   python main.py kronos-test     the test below -> reports/kronos_test_report.md
+kronos:
+  name: kronos                     # its scores are stored with the ranking models' under this name
+  weights: NeoQuasar/Kronos-small
+  weights_revision: 901c26c1332695a2a8f243eb2f37243a37bea320     # uploaded 2025-06-30, unchanged since
+  tokenizer: NeoQuasar/Kronos-Tokenizer-base
+  tokenizer_revision: 0e0117387f39004a9016484a186a908917e22426   # uploaded 2025-06-30, unchanged since
+  first_day: "2024-07-01"          # the first trading day after its training data ends
+  lookback: 90                     # daily candles it reads
+  pred_len: 10                     # days it forecasts; the score averages their closes
+  samples: 10                      # sampled paths per stock, averaged
+  temperature: 0.6
+  top_p: 0.9
+  seed: 20261219
+  test:                            # the pass mark: the same as a ranking model's in `verdict`
+    min_t: 2.0                     # both the rank IC t and the top-25 after-costs t, at the model's 5-day horizon
+    min_days: 250                  # scored days needed before it can pass or fail
+  # How the work is split. These change speed only, never a score.
+  batch_size: 32
+  workers: 4
+
 # Company filings for the ranking model (tradebot/fundamentals.py), from SEC EDGAR.
 #   python main.py fundamentals-fetch    download all, then refresh only the companies that filed
 # Each number counts from the first trading day after its filing date; a restated number only
@@ -187,6 +214,11 @@ league:
     - {name: rank-gbm-sized, model: gbm, universe: sp500_2016, risk: {max_position_pct: 0.04}}
     - {name: rank-ridge-fund-sized, model: ridge-fund, universe: sp500_2016, risk: {max_position_pct: 0.04}}
     - {name: rank-gbm-fund-sized, model: gbm-fund, universe: sp500_2016, risk: {max_position_pct: 0.04}}
+    # Added 2026-12-19, before Kronos's first score: the 25 stocks Kronos ranks highest, with the same
+    # 4% cap, 37.5% stop and 5-day re-pick as rank-gbm-sized (the one the paper account follows). It
+    # starts at kronos.first_day; its record from then to 2026-12-19 is a backtest on days Kronos never
+    # saw, and its live record starts with the next run.
+    - {name: rank-kronos-sized, model: kronos, universe: sp500_2016, risk: {max_position_pct: 0.04}}
 
 # Alerts: a failed daily run, a stop-loss, a day the bot refused to trade.
 # Every alert is kept in the database and logs/alerts.log. To also get them on a

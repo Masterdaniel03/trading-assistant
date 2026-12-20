@@ -7,7 +7,7 @@ A research and paper-trading system: price data → backtests and walk-forward t
 
 ## Environment
 - Windows 11, PowerShell. Python lives in `.venv` (`.venv\Scripts\python`).
-- Some package versions are blocked by Windows Smart App Control; `requirements.txt` excludes them. Don't upgrade past those pins without checking.
+- Some package versions are blocked by Windows Smart App Control; `requirements.txt` excludes them. Don't upgrade past those pins without checking. PyTorch 2.16 is blocked; 2.15 (CPU build) loads and is only needed for the Kronos equivalence test.
 - Keys are in `.env` (see `.env.example`): Alpaca paper keys, `GEMINI_API_KEY`, `SEC_USER_AGENT`, optional `NTFY_TOPIC` / `DISCORD_WEBHOOK_URL`. Never commit `.env` and never print key values.
 
 ## Commands
@@ -18,7 +18,7 @@ A research and paper-trading system: price data → backtests and walk-forward t
 
 ## Layout
 - `main.py`: the CLI (one `cmd_*` function per command). `config.yaml`: all settings, loaded by `tradebot/config.py`, which also resolves paths.
-- `tradebot/`: `data.py` prices, `strategies.py`, `backtest.py`, `walkforward.py`, `rebalance.py` + `risk.py` + `broker.py` (paper bot), `paper_rank.py` (the paper account copying a league rank bot), `league.py`, `research.py` + `llm.py` + `news.py` (LLM notes), `events.py` (the LLM reading SEC earnings releases, scored forward), `verdict.py` (a verdict on one stock: every signal, what each has proven, SEC warnings, fixed rules; scored forward), `newstest.py` + `news_archive.py`, `modeldata.py` + `features.py` + `fundamentals.py` + `rankmodel.py` (ranking model), `daily.py` (scheduled run), `alerts.py`, `dashboard_data.py` + `dashboard_charts.py`, `manifest.py` (run records on test reports).
+- `tradebot/`: `data.py` prices, `strategies.py`, `backtest.py`, `walkforward.py`, `rebalance.py` + `risk.py` + `broker.py` (paper bot), `paper_rank.py` (the paper account copying a league rank bot), `league.py`, `research.py` + `llm.py` + `news.py` (LLM notes), `events.py` (the LLM reading SEC earnings releases, scored forward), `verdict.py` (a verdict on one stock: every signal, what each has proven, SEC warnings, fixed rules; scored forward), `newstest.py` + `news_archive.py`, `modeldata.py` + `features.py` + `fundamentals.py` + `rankmodel.py` (ranking model), `kronos_model.py` + `kronos_numpy.py` + `kronos_vendor/` (Kronos, a pretrained candlestick model, as a ranker; the NumPy forward pass is checked against the authors' PyTorch code), `daily.py` (scheduled run), `alerts.py`, `dashboard_data.py` + `dashboard_charts.py`, `manifest.py` (run records on test reports).
 - `dashboard.py`: the Streamlit page. `universes/`: the no-hindsight S&P 500 list as of end 2015, plus its SEC CIKs, CIK successors, and today's ticker for each stock (checked by price). `scripts/`: `build_universe.py`, `build_tickers_today.py`, `install_schedule.ps1`, `league_attribution.py` (what the stop-loss and costs take from the rank bots; read-only).
 - Generated and not committed: `data/*.db`, `data/models/`, `logs/`, most of `reports/`.
 

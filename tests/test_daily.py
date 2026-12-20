@@ -14,7 +14,8 @@ def recorder(codes=None):
     return run, calls
 
 
-EVERY_DAY = ["fetch", "model-fetch", "fundamentals-fetch", "model-score", "paper", "research", "events", "league"]
+EVERY_DAY = ["fetch", "model-fetch", "fundamentals-fetch", "model-score", "paper", "kronos-score", "research",
+             "events", "league"]
 
 
 def test_a_normal_weekday_runs_its_steps_in_order_with_the_model_scored_before_trading(tmp_path):
@@ -41,7 +42,8 @@ def test_weekends_and_holidays_do_nothing(tmp_path):
 def test_weekly_re_tests_run_on_the_last_trading_day_of_the_week(tmp_path):
     run, calls = recorder()
     daily_run(tmp_path, WEEK, "2026-11-13", run)                     # Friday
-    assert calls == EVERY_DAY + ["news-archive", "walk-forward", "news-test", "events-score", "model-test"]
+    assert calls == EVERY_DAY + ["news-archive", "walk-forward", "news-test", "events-score", "model-test",
+                             "kronos-test"]
     assert is_last_trading_day_of_week(["2026-11-25", "2026-11-26"], "2026-11-26")   # short week
     assert not is_last_trading_day_of_week(WEEK, "2026-11-12")
 
@@ -51,7 +53,7 @@ def test_a_failed_step_does_not_stop_the_next_ones(tmp_path):
     results = daily_run(tmp_path, WEEK, "2026-11-11", run)
     assert calls == EVERY_DAY                                        # paper's own guards decide
     assert dict(results) == {"fetch prices": 1, "model prices": 0, "company filings (SEC)": 0, "model scores": 0,
-                             "paper trading": 0, "research notes (Gemini)": 1,
+                             "paper trading": 0, "Kronos scores": 0, "research notes (Gemini)": 1,
                              "earnings releases (SEC + Gemini)": 0, "bot league": 0}
     assert "problems in: fetch prices, research notes (Gemini)" in (
         tmp_path / "logs" / "daily_run.log").read_text(encoding="utf-8")

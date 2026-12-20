@@ -80,6 +80,7 @@ def load_bots(cfg: dict) -> list[BotSpec]:
     league = cfg.get("league") or {}
     universes = cfg.get("universes") or {}
     model_cfg = cfg.get("model") or {}
+    kronos = cfg.get("kronos") or {}
     bots, seen = [], set()
     for entry in league.get("bots", []):
         name = entry["name"]
@@ -101,17 +102,24 @@ def load_bots(cfg: dict) -> list[BotSpec]:
         start = str(entry["start"]) if entry.get("start") else None
         if "model" in entry:
             model = entry["model"]
-            if model not in (model_cfg.get("models") or {}):
+            is_kronos = bool(kronos) and model == kronos.get("name")
+            if not is_kronos and model not in (model_cfg.get("models") or {}):
                 raise ValueError(f"League bot {name!r}: model {model!r} is not listed under `model.models` "
-                                 f"(options: {sorted(model_cfg.get('models') or {})}).")
+                                 f"or as `kronos.name` (options: {sorted(model_cfg.get('models') or {})}).")
             if universe != model_cfg.get("universe"):
                 raise ValueError(f"League bot {name!r}: a rank bot must use the model's universe "
                                  f"({model_cfg.get('universe')!r}), because only those stocks are scored.")
             # The model's own settings are part of the bot: changing them restarts its live record.
-            params = {"model_settings": model_cfg["models"][model], "horizon_days": model_cfg["horizon_days"],
-                      "first_test_year": model_cfg["first_test_year"]}
+            if is_kronos:   # how the work is split never changes a score, so it is not part of the bot
+                params = {"model_settings": {k: v for k, v in kronos.items() if k not in ("batch_size", "workers")},
+                          "horizon_days": model_cfg["horizon_days"]}
+                first = str(kronos["first_day"])
+            else:
+                params = {"model_settings": model_cfg["models"][model], "horizon_days": model_cfg["horizon_days"],
+                          "first_test_year": model_cfg["first_test_year"]}
+                first = f"{model_cfg['first_test_year']}-01-01"
             bots.append(BotSpec(name, f"rank ({model})", universe, tuple(symbols), params, risk, stop,
-                                start or f"{model_cfg['first_test_year']}-01-01", model,
+                                start or first, model,
                                 int(entry.get("top_n", model_cfg.get("top_n", 25))),
                                 int(entry.get("rebalance_days", model_cfg["horizon_days"]))))
             continue

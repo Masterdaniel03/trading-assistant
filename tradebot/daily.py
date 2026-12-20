@@ -51,6 +51,7 @@ DAILY = [
     Step("company filings (SEC)", ["fundamentals-fetch"]),
     Step("model scores", ["model-score"]),
     Step("paper trading", ["paper", "--execute"]),
+    Step("Kronos scores", ["kronos-score"]),
     Step("research notes (Gemini)", ["research"]),
     Step("earnings releases (SEC + Gemini)", ["events"]),
     Step("bot league", ["league"]),
@@ -59,6 +60,7 @@ DAILY = [
     Step("news test", ["news-test"], weekly=True),
     Step("earnings release scores", ["events-score"], weekly=True),
     Step("ranking model test", ["model-test"], weekly=True),
+    Step("Kronos test", ["kronos-test"], weekly=True),
 ]
 
 

@@ -20,6 +20,8 @@
     python main.py model-fetch               # prices for the ranking model's wide universe (Alpaca)
     python main.py model-score               # score every stock for the days not scored yet
     python main.py model-test                # walk-forward test of the ranking model, with a report
+    python main.py kronos-score              # Kronos (a candlestick model) scores the days not scored yet
+    python main.py kronos-test               # Kronos against the ranking models, with its pass mark
     python main.py league                    # replay every league bot and print the leaderboard
     python main.py pause | resume            # stop the paper bot from buying / let it buy again
     python main.py alerts                    # recent alerts; `alert-test` sends a test one
@@ -646,6 +648,13 @@ def cmd_verdict(cfg, args):
 
             signals = verdict.model_signals(mconn, list(mc["models"]), sym2015, int(mc["top_n"]), report,
                                             float(vc["min_t"]))
+            kc = cfg.get("kronos")
+            if kc:   # its own vote: a different idea from the ranking models, with its own test
+                kreport = REPORTS / "kronos_test_report.md"
+                signals += verdict.model_signals(
+                    mconn, [kc["name"]], sym2015, int(mc["top_n"]),
+                    kreport.read_text(encoding="utf-8") if kreport.exists() else "", float(vc["min_t"]),
+                    "kronos-test", "Kronos candlestick model")
             signals.append(verdict.trend_signal(close, _strategy_params(cfg, "sma_crossover", ticker)))
             signals.append(verdict.research_signal(conn, ticker, today, int(vc["research_max_age_days"])))
             signals.append(verdict.earnings_signal(econn, ticker, today, int(vc["earnings_note_max_age_days"]),
@@ -1169,6 +1178,49 @@ def cmd_model_test(cfg, args):
     _save_report(REPORTS / "model_test_report.md", report, record)
 
 
+def _kronos_setup(cfg):
+    kc = cfg.get("kronos")
+    if not kc:
+        sys.exit("config.yaml has no `kronos` section.")
+    model, conn = _model_setup(cfg)
+    return kc, model, conn
+
+
+def cmd_kronos_score(cfg, args):
+    """Score every day from kronos.first_day on that has no Kronos score yet (tradebot/kronos_model.py)."""
+    from tradebot import kronos_model, modeldata
+
+    kc, model, conn = _kronos_setup(cfg)
+    with RunLog(LOGS / "model.log", "kronos-score") as say:
+        panels, _ = modeldata.load_clean_panels(conn, model.get("break_ratio"))
+        if not panels:
+            sys.exit("No prices for the model yet. Run: python main.py model-fetch")
+        kronos_model.score_days(conn, panels, kc, say=say, limit=args.limit)
+        last = conn.execute("SELECT MAX(date) FROM model_scores WHERE model = ?", (kc["name"],)).fetchone()[0]
+        say(f"Kronos scored up to {last}.")
+
+
+def cmd_kronos_test(cfg, args):
+    """Kronos against the ranking models on the same days, with its pass mark. Research only."""
+    from tradebot import kronos_model, modeldata, rankmodel
+
+    kc, model, conn = _kronos_setup(cfg)
+    if not conn.execute("SELECT 1 FROM model_scores WHERE model = ? LIMIT 1", (kc["name"],)).fetchone():
+        sys.exit("No Kronos scores yet. Run: python main.py kronos-score")
+    record = manifest.build("kronos-test", cfg["universes"][model["universe"]])
+    with RunLog(LOGS / "model.log", "kronos-test") as say:
+        panels, _ = modeldata.load_clean_panels(conn, model.get("break_ratio"))
+        data = rankmodel.build_dataset(panels, int(model["horizon_days"]))
+        top_n, cost_bps = int(model.get("top_n", 25)), float(cfg["backtest"]["cost_bps"])
+        results, days = kronos_model.evaluate(conn, data, kc, list(model["models"]), top_n, cost_bps)
+        problems = kronos_model.audit(conn, kc, panels)
+        info = {"symbols": len(data.symbols), "horizon": data.horizon, "top_n": top_n, "cost_bps": cost_bps}
+        report = kronos_model.render(results, days, kc, info, problems)
+    _save_report(REPORTS / "kronos_test_report.md", report, record)
+    if problems:
+        sys.exit("The point-in-time audit failed: see the report.")
+
+
 def cmd_league(cfg, args):
     """Replay every league bot from stored prices and print the leaderboard."""
     from tradebot.league import run_league
@@ -1312,6 +1364,9 @@ def build_parser():
     lt.add_argument("--notes")
     sub.add_parser("report")
     sub.add_parser("league", help="replay every league bot from stored prices; print the leaderboard")
+    ks = sub.add_parser("kronos-score", help="score the days Kronos has not scored yet (the first run takes hours)")
+    ks.add_argument("--limit", type=int, help="score at most this many days, then stop")
+    sub.add_parser("kronos-test", help="test Kronos against the ranking models on the same days")
     mf = sub.add_parser("model-fetch", help="download or refresh the ranking model's prices (Alpaca)")
     mf.add_argument("--full", action="store_true", help="download the whole history again")
     ff = sub.add_parser("fundamentals-fetch",
@@ -1344,6 +1399,7 @@ COMMANDS = {
     "league": cmd_league, "pause": cmd_pause, "resume": cmd_pause,
     "model-fetch": cmd_model_fetch, "fundamentals-fetch": cmd_fundamentals_fetch,
     "model-score": cmd_model_score, "model-test": cmd_model_test,
+    "kronos-score": cmd_kronos_score, "kronos-test": cmd_kronos_test,
     "alerts": cmd_alerts, "alert-test": cmd_alert_test, "dashboard": cmd_dashboard,
 }
 
